@@ -36,7 +36,7 @@ spec:
         - name: HEALTH_PORT
           value: "8080"
         - name: ALLOWED_PATHS
-          value: "/healthz,/readyz,/public,/favicon.ico"
+          value: "/healthz,/readyz,/public/,/favicon.ico"  # exact paths; trailing "/" = segment prefix
         - name: USERS_JSON
           valueFrom:
             secretKeyRef:
@@ -77,13 +77,11 @@ spec:
   - name: health
     port: 8080
     targetPort: 8080
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: ext-authz-users
-  namespace: auth
-type: Opaque
-stringData:
-  users.json: |
-    {"admin":"changeme","readonly":"readonly123"}
+# The Secret holding credentials is NOT committed here. USERS_JSON maps each
+# username to a bcrypt hash of its password (never the plaintext):
+#
+#   HASH=$(echo -n 'a-long-random-password' | go run . hash-password)
+#   kubectl -n auth create secret generic ext-authz-users \
+#     --from-literal=users.json="{\"admin\":\"$HASH\"}"
+#
+# The server refuses to start if USERS_JSON is missing or contains a non-bcrypt value.
