@@ -21,9 +21,13 @@ This guide walks you through the entire loop: **clone, change, build, deploy, ob
 Install these before starting:
 
 ```bash
-# Go (Istio requires Go 1.22+)
+# Go: use the version declared in the go.mod of the branch you build.
+# Istio tracks recent Go releases closely (master declares go 1.27.1 as of
+# December 2026), so check after cloning:
+#   grep '^go ' go.mod
+# Alternatively, build inside Istio's build container (BUILD_WITH_CONTAINER=1),
+# which ships the right toolchain.
 go version
-# go version go1.22.x or higher
 
 # Docker
 docker version
@@ -49,12 +53,17 @@ curl -L https://istio.io/downloadIstio | sh -
 git clone https://github.com/istio/istio.git
 cd istio
 
-# Check out the branch you want to base your changes on
-# For latest stable:
-git checkout release-1.24
+# Check out the branch you want to base your changes on.
+# For the latest stable release line (1.32.x as of December 2026):
+git checkout release-1.32
 # Or stay on master for bleeding edge:
 # git checkout master
+
+# Confirm the Go version this branch needs
+grep '^go ' go.mod
 ```
+
+Upstream contributions go to `master`. Pick a `release-1.xx` branch only if you need to match a cluster running that release, and check the [supported releases](https://istio.io/latest/docs/releases/supported-releases/) page first: old branches fall out of support quickly.
 
 ## Step 2: Understand the Istiod Source Layout
 
@@ -76,11 +85,13 @@ istio/
 │       ├── xds/                # ← xDS server implementation
 │       │   ├── ads.go          # ← Aggregated Discovery Service
 │       │   └── delta.go        # ← Delta xDS (incremental push)
-│       └── security/           # ← CA, cert signing
+│       └── security/           # ← Authn/authz policy translation, trust domains
 ├── pkg/
 │   ├── config/                 # ← Config API types
-│   ├── envoy/                  # ← Envoy API Go bindings
+│   ├── envoy/                  # ← Agent-side Envoy process management
 │   └── kube/                   # ← Kubernetes client helpers
+├── security/
+│   └── pkg/                    # ← CA, CSR signing, cert utilities
 ├── manifests/                  # ← Helm charts & install templates
 ├── tools/                      # ← Build scripts
 └── Makefile                    # ← Build targets
@@ -91,26 +102,14 @@ The key directories:
 - **`pilot/pkg/networking/core/`** — where Envoy listeners, routes, and clusters are generated
 - **`pilot/pkg/model/`** — the internal model that bridges K8s resources to Envoy config
 
+The istiod CA is wired up in `pilot/pkg/bootstrap/istio_ca.go`, with the signing logic under `security/pkg/`. The Envoy API Go types themselves come from the `github.com/envoyproxy/go-control-plane` module, not from this repo.
+
 ## Step 3: Create a Local Kubernetes Cluster
 
-Use `kind` to create a cluster. We'll use a config that exposes ports needed for debugging:
+Use `kind` to create a cluster. No special port mappings are needed: when you want to reach istiod or a sidecar from your laptop, use `kubectl port-forward` (shown later). Avoid exposing istiod's plaintext xDS port (15010) on the host.
 
 ```bash
-cat <<'EOF' > kind-config.yaml
-kind: Cluster
-apiVersion: kind.x-k8s.io/v1alpha4
-nodes:
-- role: control-plane
-  extraPortMappings:
-  - containerPort: 30000
-    hostPort: 15014
-    protocol: TCP
-  - containerPort: 30001
-    hostPort: 15010
-    protocol: TCP
-EOF
-
-kind create cluster --name istio-dev --config kind-config.yaml
+kind create cluster --name istio-dev
 
 # Verify
 kubectl cluster-info --context kind-istio-dev
@@ -118,74 +117,65 @@ kubectl cluster-info --context kind-istio-dev
 
 ## Step 4: Make Your Change
 
-Here's a concrete example — we'll add a custom response header to every Envoy sidecar via the xDS config that Istiod pushes. This proves the full loop: you change Istiod, and every connected proxy picks it up.
+Here's a concrete example: we'll add a custom response header to the default outbound HTTP routes that Istiod pushes to every sidecar. This proves the full loop: you change Istiod, and every connected proxy picks it up.
 
-Edit `pilot/pkg/networking/core/listener_builder.go`:
+It matters *which* function you change. The test app in Step 8 is httpbin **without** a VirtualService. For a service with no VirtualService, the sidecar's outbound route comes from `BuildDefaultHTTPOutboundRoute` in `pilot/pkg/networking/core/route/route.go`. Routes for services that *do* have a VirtualService are built by `TranslateRoute` in the same file instead, so a change there would not show up for plain httpbin.
 
-```bash
-# Open the listener builder
-# Find the function that builds HTTP connection manager filters
+Edit `BuildDefaultHTTPOutboundRoute` in `pilot/pkg/networking/core/route/route.go`. In that file, `route` is the imported go-control-plane package (`envoy/config/route/v3`) and `core` is `envoy/config/core/v3`, so the variable holding the route is `out`:
+
+```diff
+ func BuildDefaultHTTPOutboundRoute(clusterName string, operation string, mesh *meshconfig.MeshConfig) *route.Route {
+ 	out := buildDefaultHTTPRoute(clusterName, operation)
+ 	// Add a default retry policy for outbound routes.
+ 	out.GetRoute().RetryPolicy = retry.ConvertPolicy(mesh.GetDefaultHttpRetryPolicy(), false)
+ 	setTimeout(out.GetRoute(), nil, nil)
++	out.ResponseHeadersToAdd = append(out.ResponseHeadersToAdd, &core.HeaderValueOption{
++		Header: &core.HeaderValue{
++			Key:   "x-istiod-dev",
++			Value: "locally-modified",
++		},
++		AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
++	})
+ 	return out
+ }
 ```
 
-For a simpler, more visible change, let's add a custom header to all outbound HTTP routes. Edit `pilot/pkg/networking/core/route/route.go`:
+(The function body above is from master as of December 2026; check it against your branch before applying.)
 
-```go
-// Find the function BuildHTTPRouteMatch or similar route-building function
-// and add a response header to every generated route.
-
-// Example: In the function that creates route.Route objects,
-// add a response header manipulation:
-
-// Before returning the route, add:
-if route.ResponseHeadersToAdd == nil {
-    route.ResponseHeadersToAdd = make([]*core.HeaderValueOption, 0)
-}
-route.ResponseHeadersToAdd = append(route.ResponseHeadersToAdd, &core.HeaderValueOption{
-    Header: &core.HeaderValue{
-        Key:   "x-istiod-dev",
-        Value: "locally-modified",
-    },
-    AppendAction: core.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-})
-```
-
-> **Tip**: For your first time, start with something easily observable — like adding a header, modifying a log line, or changing a default timeout. You can verify it worked by inspecting Envoy's config dump.
+> **Tip**: For your first time, start with something easily observable — like adding a header, modifying a log line, or changing a default timeout. You can verify it worked by inspecting Envoy's config dump. If you would rather exercise the VirtualService path, patch `TranslateRoute` and apply a VirtualService for httpbin before testing.
 
 ## Step 5: Build Istiod
 
-Istio uses `make` for builds. Build the `pilot-discovery` binary (which *is* Istiod):
+Istio uses `make` for builds. The `pilot-discovery` binary *is* Istiod:
 
 ```bash
-# Build just the pilot-discovery binary for your platform
+# Build all Istio Go binaries (pilot-discovery, pilot-agent, istioctl, ...)
+# into out/<os>_<arch>/
 make build
 
-# Or build only the pilot-discovery binary specifically:
+# Or build only pilot-discovery, to a path of your choosing:
 go build -o out/pilot-discovery ./pilot/cmd/pilot-discovery
 
-# Verify the binary
+# Verify the binary you built with go build
 ./out/pilot-discovery version
 ```
 
 ### Build the Docker Image
 
-To deploy into kind, you need a container image:
+To deploy into kind, you need a container image. Set `HUB` and `TAG` once and pass them to every `make` call, so the image name matches what you load and deploy:
 
 ```bash
-# Build the Istiod Docker image
-# This uses the Makefile target that builds all images
-make docker.pilot
-
-# Or build just the pilot image with a custom tag:
 export HUB=localhost
 export TAG=dev-$(date +%s)
 
-make docker.pilot \
-  HUB=${HUB} \
-  TAG=${TAG}
+# Build the istiod image: ${HUB}/pilot:${TAG}
+make docker.pilot HUB=${HUB} TAG=${TAG}
 
 # Verify the image was built
 docker images | grep pilot
 ```
+
+This guide only rebuilds istiod and keeps the released sidecar image (`proxyv2`). If you also change agent or injection-template code, build the proxy image too with `make docker.pilot docker.proxyv2 HUB=${HUB} TAG=${TAG}`, `kind load` both images in the next step, and point the sidecars at it as well (for example with `--set hub=${HUB} --set tag=${TAG}` in Step 7, which is only safe once *every* image it retargets has been built and loaded).
 
 ## Step 6: Load the Image into kind
 
@@ -201,15 +191,13 @@ docker exec istio-dev-control-plane crictl images | grep pilot
 
 ## Step 7: Install Istio with Your Custom Istiod
 
-Use `istioctl` to install Istio, overriding the Istiod image with your local build:
+Use `istioctl` to install Istio, overriding **only** the Istiod image with your local build. Do not set the global `hub`/`tag` here: that retargets every image, including the `proxyv2` image used by injected sidecars and the ingress gateway, to `${HUB}/proxyv2:${TAG}`, which you never built, and those pods would sit in `ImagePullBackOff`. The istiod chart uses `values.pilot.image` verbatim when it contains a `/`:
 
 ```bash
-# Generate the install manifest with your custom image
+# Install with the released images, except istiod
 istioctl install \
   --set profile=default \
-  --set hub=${HUB} \
-  --set tag=${TAG} \
-  --set values.pilot.image=pilot \
+  --set values.pilot.image=${HUB}/pilot:${TAG} \
   -y
 
 # Verify Istiod is running with your image
@@ -241,16 +229,23 @@ kubectl label namespace default istio-injection=enabled --overwrite
 # Deploy httpbin (a useful test workload)
 kubectl apply -f samples/httpbin/httpbin.yaml
 
-# Deploy sleep (a client pod for testing)
-kubectl apply -f samples/sleep/sleep.yaml
+# Deploy curl (a client pod for testing; this sample replaced the old "sleep" sample)
+kubectl apply -f samples/curl/curl.yaml
 
 # Wait for pods with sidecars
 kubectl wait --for=condition=Ready pod -l app=httpbin --timeout=120s
-kubectl wait --for=condition=Ready pod -l app=sleep --timeout=120s
+kubectl wait --for=condition=Ready pod -l app=curl --timeout=120s
 
 # Verify sidecar injection
-kubectl get pods -l app=httpbin -o jsonpath='{.items[0].spec.containers[*].name}'
-# Should output: httpbin istio-proxy
+istioctl x check-inject deploy/httpbin
+
+# Or inspect the pod spec. On Kubernetes 1.33+ (current kind node images),
+# istio-proxy is injected as a native sidecar: an init container with
+# restartPolicy: Always. So check both lists:
+kubectl get pods -l app=httpbin \
+  -o jsonpath='init: {.items[0].spec.initContainers[*].name}{"\n"}main: {.items[0].spec.containers[*].name}{"\n"}'
+# Native sidecar:  istio-proxy appears under "init" (next to istio-init, unless you use istio-cni)
+# Classic sidecar: istio-proxy appears under "main" next to httpbin
 ```
 
 ## Step 9: Verify Your Changes
@@ -259,9 +254,11 @@ kubectl get pods -l app=httpbin -o jsonpath='{.items[0].spec.containers[*].name}
 
 The most direct way to see if your Istiod changes took effect is to inspect the Envoy sidecar's configuration:
 
+The header is added to the *outbound* route for httpbin, so look at the client (`curl`) sidecar. By default every sidecar gets outbound routes for every service, so httpbin's own sidecar will show it as well.
+
 ```bash
-# Dump the full Envoy config from the httpbin sidecar
-istioctl proxy-config all deploy/httpbin -o json > /tmp/envoy-config.json
+# Dump the full Envoy config from the curl sidecar
+istioctl proxy-config all deploy/curl -o json > /tmp/envoy-config.json
 
 # If you added a response header, search for it:
 grep -r "x-istiod-dev" /tmp/envoy-config.json
@@ -269,7 +266,7 @@ grep -r "x-istiod-dev" /tmp/envoy-config.json
 
 # Or check specific config types:
 # Routes:
-istioctl proxy-config routes deploy/httpbin -o json | grep "x-istiod-dev"
+istioctl proxy-config routes deploy/curl -o json | grep "x-istiod-dev"
 
 # Listeners:
 istioctl proxy-config listeners deploy/httpbin
@@ -281,8 +278,8 @@ istioctl proxy-config clusters deploy/httpbin
 ### Test End-to-End
 
 ```bash
-# Send a request from sleep to httpbin and check response headers
-kubectl exec deploy/sleep -c sleep -- \
+# Send a request from curl to httpbin and check response headers
+kubectl exec deploy/curl -c curl -- \
   curl -s -D - http://httpbin.default:8000/get | head -20
 
 # If you added the x-istiod-dev header, you should see:
@@ -322,7 +319,7 @@ kubectl rollout restart deployment/istiod -n istio-system
 kubectl rollout status deployment/istiod -n istio-system
 
 # 6. Verify
-istioctl proxy-config routes deploy/httpbin -o json | grep "x-istiod-dev"
+istioctl proxy-config routes deploy/curl -o json | grep "x-istiod-dev"
 ```
 
 You can wrap this in a script:
@@ -351,7 +348,7 @@ kubectl rollout status deployment/istiod -n istio-system --timeout=120s
 
 echo "==> Istiod restarted. Checking proxy config in 5s..."
 sleep 5
-istioctl proxy-config routes deploy/httpbin -o json | head -30
+istioctl proxy-config routes deploy/curl -o json | grep "x-istiod-dev" || echo "header not found yet"
 
 echo "==> Done"
 ```
@@ -365,24 +362,24 @@ chmod +x dev-loop.sh
 
 ### Attach a Debugger to Istiod
 
-For deeper debugging, you can run Istiod with Delve:
+For stepping through translation logic, the simplest setup is to run istiod **outside** the cluster under [Delve](https://github.com/go-delve/delve), pointed at your kind cluster:
 
 ```bash
 # Build with debug symbols (disable optimizations)
 go build -gcflags="all=-N -l" -o out/pilot-discovery ./pilot/cmd/pilot-discovery
 
-# In a separate terminal, port-forward to Istiod
-kubectl port-forward -n istio-system deploy/istiod 15014:15014 8080:8080
-```
+# Reuse the mesh config of the in-cluster install
+kubectl get configmap istio -n istio-system -o jsonpath='{.data.mesh}' > /tmp/mesh.yaml
 
-Alternatively, run Istiod outside the cluster for maximum debug flexibility:
-
-```bash
-# Run Istiod locally, pointing at your kind cluster's kubeconfig
-./out/pilot-discovery discovery \
+# Run istiod under Delve (install dlv with: go install github.com/go-delve/delve/cmd/dlv@latest)
+dlv exec ./out/pilot-discovery -- discovery \
   --kubeconfig=$HOME/.kube/config \
-  --meshConfig=manifests/mesh/mesh.yaml
+  --meshConfig=/tmp/mesh.yaml
 ```
+
+In Delve, set a breakpoint (for example `break istio.io/istio/pilot/pkg/networking/core/route.BuildDefaultHTTPOutboundRoute`) and `continue`. Your IDE's Go debugger can launch the same command.
+
+Be clear about what this mode gives you. The local istiod watches the cluster and builds config, but the in-cluster sidecars stay connected to the in-cluster istiod: they cannot reach a process on your laptop, and they would not trust its certificates. This mode is for stepping through translation logic (for example, by hitting the local process's debug endpoints on port 15014, such as `/debug/syncz`). Making real proxies connect to a local istiod needs extra wiring (a reachable discovery address and matching certificates) and is beyond this guide; to see the effect on real proxies, deploy your image into the cluster as in Steps 5–7.
 
 ### Watch xDS Pushes in Real Time
 
@@ -393,7 +390,7 @@ istioctl proxy-status
 # Example output:
 # NAME              CLUSTER   CDS   LDS   EDS   RDS   ECDS  ISTIOD
 # httpbin-xxx       Kubernetes SYNCED SYNCED SYNCED SYNCED       istiod-xxx
-# sleep-xxx         Kubernetes SYNCED SYNCED SYNCED SYNCED       istiod-xxx
+# curl-xxx          Kubernetes SYNCED SYNCED SYNCED SYNCED       istiod-xxx
 ```
 
 ### Inspect xDS Traffic with Envoy Admin API
@@ -414,28 +411,34 @@ curl -s localhost:15000/server_info | jq .
 
 # Stats with xDS metrics
 curl -s localhost:15000/stats | grep "xds"
-
-# Force a config reload from the control plane
-curl -X POST localhost:15000/draining_listeners
 ```
+
+Envoy's admin API has no endpoint that forces a config refetch from the control plane. To make istiod push again, change a relevant config object (for example, apply or edit a VirtualService) or restart istiod, then confirm the proxy is `SYNCED` with `istioctl proxy-status`.
 
 ### Enable Verbose Logging in Istiod
 
+Use `istioctl admin log`, which talks to istiod's ControlZ endpoint (port 9876) for you. Many istiod images ship without `curl`, so `kubectl exec ... curl` is not reliable.
+
 ```bash
-# Set Istiod log level dynamically (no restart needed)
-kubectl exec -n istio-system deploy/istiod -- \
-  curl -X PUT "localhost:8080/scopej/ads" \
-  -d '{"output_level": "debug"}'
+# List istiod's logging scopes and their current levels
+istioctl admin log
 
-# Or set specific scopes:
-# ads — xDS push/pull
-# model — service model changes
-# networking — listener/route/cluster generation
+# Set log levels dynamically (no restart needed)
+istioctl admin log --level ads:debug,push:debug
 
-kubectl exec -n istio-system deploy/istiod -- \
-  curl -X PUT "localhost:8080/scopej/networking" \
-  -d '{"output_level": "debug"}'
+# Useful scopes:
+# ads          — xDS connections, requests, and responses
+# delta        — delta xDS
+# push         — why pushes are triggered
+# model        — service model changes
+# kube         — Kubernetes service registry
+# serviceentry — ServiceEntry registry
+
+# Reset to defaults when done
+istioctl admin log --reset
 ```
+
+If you prefer the raw API, port-forward ControlZ with `kubectl port-forward -n istio-system deploy/istiod 9876:9876` and use its `/scopej/<scope>` endpoint from your laptop.
 
 ## Common Changes and Where to Make Them
 
@@ -445,7 +448,8 @@ kubectl exec -n istio-system deploy/istiod -- \
 | Modify HTTP route generation | `pilot/pkg/networking/core/route/route.go` |
 | Change cluster (upstream) config | `pilot/pkg/networking/core/cluster_builder.go` |
 | Add a new xDS resource type | `pilot/pkg/xds/ads.go`, `pilot/pkg/xds/delta.go` |
-| Modify mTLS/cert behavior | `pilot/pkg/security/` |
+| Modify authn/authz policy translation | `pilot/pkg/security/` |
+| Modify CA / certificate signing | `security/pkg/`, `pilot/pkg/bootstrap/istio_ca.go` |
 | Change service discovery | `pilot/pkg/serviceregistry/kube/controller/` |
 | Add a new feature flag | `pilot/pkg/features/pilot.go` |
 | Modify sidecar injection | `pkg/kube/inject/` |

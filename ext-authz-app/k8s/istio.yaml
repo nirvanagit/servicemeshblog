@@ -1,17 +1,23 @@
 # Step 1: Register the ext_authz provider in Istio's mesh config.
-# Run: kubectl edit configmap istio -n istio-system
-# Add this under mesh.extensionProviders:
+# Put it in your install values (IstioOperator spec.meshConfig, or the istiod
+# Helm chart's meshConfig value) so upgrades don't overwrite it:
 #
-# extensionProviders:
-# - name: "ext-authz-grpc"
-#   envoyExtAuthzGrpc:
-#     service: "ext-authz.auth.svc.cluster.local"
-#     port: 9001
-#     timeout: 3s
-#     failOpen: false
+# meshConfig:
+#   extensionProviders:
+#   - name: "ext-authz-grpc"
+#     envoyExtAuthzGrpc:
+#       service: "ext-authz.auth.svc.cluster.local"
+#       port: 9001
+#       timeout: 3s
+#       failOpen: false
+#       statusOnError: "503"   # outages show as 503, not as a 403 "denied"
+#
+# istiod picks up mesh config changes without a restart.
 
 ---
 # Step 2: Apply this AuthorizationPolicy to enforce auth on the gateway.
+# Scope with "/*" and a narrow list of exact notPaths: anything a CUSTOM policy
+# does not match is NOT checked at all.
 apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
@@ -31,6 +37,37 @@ spec:
         notPaths: ["/healthz", "/readyz"]
 
 ---
+# Step 3: Lock down the auth server itself. Check requests carry the client's
+# credentials, so require mTLS and only accept calls from the gateway identity.
+# Adjust the service account to match your gateway installation.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: auth
+spec:
+  mtls:
+    mode: STRICT
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: ext-authz-allow-gateway
+  namespace: auth
+spec:
+  selector:
+    matchLabels:
+      app: ext-authz
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+    to:
+    - operation:
+        ports: ["9001"]
+
+---
 # Optional: Apply to specific workloads instead of the gateway.
 # This enforces auth at the sidecar level for the "frontend" service.
 apiVersion: security.istio.io/v1
@@ -48,4 +85,5 @@ spec:
   rules:
   - to:
     - operation:
-        paths: ["/api/*", "/admin/*"]
+        paths: ["/*"]
+        notPaths: ["/healthz", "/readyz"]

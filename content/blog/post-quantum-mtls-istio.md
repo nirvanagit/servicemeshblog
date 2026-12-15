@@ -19,8 +19,8 @@ Nobody can do that yet. The threat is that an attacker who **records encrypted t
 Three things make this a practical topic for mesh operators, not just a research one:
 
 1. **The hybrid key exchange is a standard.** [RFC 10024](https://www.rfc-editor.org/rfc/rfc10024) (August 2026) defines `X25519MLKEM768` for TLS 1.3. It combines classical X25519 with ML-KEM-768, the NIST post-quantum KEM.
-2. **Envoy offers it by default.** In current Envoy releases, the default `ecdh_curves` list starts with `X25519MLKEM768`, for both downstream and upstream connections, in regular and FIPS builds ([`TlsParameters` API reference](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto), [TLS overview](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/security/ssl)). Two caveats: older Istio releases ship older Envoys with older defaults, and **what counts is what Istio programs**, because a compliance policy or `meshConfig.tlsDefaults.ecdhCurves` overrides the Envoy default.
-3. **Istio can enforce it.** Since [Istio 1.27](https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/), `COMPLIANCE_POLICY=pqc` rejects classical-only handshakes across the dataplane.
+2. **Envoy offers it by default.** In current Envoy releases, the default `ecdh_curves` list starts with `X25519MLKEM768`, for both downstream and upstream connections, in regular and FIPS builds ([`TlsParameters` API reference](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto), [TLS overview](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/security/ssl)). Two caveats: older Istio releases ship older Envoys with older defaults, and **what counts is what Istio programs**. A compliance policy overrides the Envoy default everywhere. `meshConfig.tlsDefaults.ecdhCurves` can override it too, but only for non-mesh TLS (gateway `SIMPLE`/`MUTUAL` servers and DestinationRule `SIMPLE`/`MUTUAL` origination): the [MeshConfig reference](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/) says `tlsDefaults` covers all traffic except `ISTIO_MUTUAL`, and that mesh mTLS does not respect ECDH curves.
+3. **Istio can enforce it.** Since [Istio 1.27](https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/), `COMPLIANCE_POLICY=pqc` rejects classical-only handshakes across the dataplane. Every [currently supported release](https://istio.io/latest/docs/releases/supported-releases/) has it.
 
 This post covers what post-quantum (PQ) mTLS protects in a mesh, what it costs on the wire, how to check what your proxies actually negotiate, and how to roll out enforcement without breaking clients.
 
@@ -147,12 +147,13 @@ Filter the file on the hybrid group's codepoint, **4588 (0x11EC)**. Port 9080 is
 
 ```bash
 tshark -r mtls.pcap -d tcp.port==9080,tls -Y 'tls.handshake.type == 2' \
-  -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group
+  -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group \
+  -e tls.handshake.extensions_key_share_selected_group
 ```
 
 `4588` means hybrid. `29` (X25519) or `23` (P-256) means classical.
 
-A HelloRetryRequest is also handshake type 2, so this filter catches those too. The same server sending two type-2 messages on one connection means a retry happened. Counting retries is a useful signal on its own: it tells you which clients pay the extra round trip.
+A HelloRetryRequest is also handshake type 2, so this filter catches those too. An HRR's `key_share` carries only the group the server is asking for, so Wireshark puts it in the *selected group* field (the last column) and leaves the regular group column empty. The same server sending two type-2 messages on one connection means a retry happened. Counting retries is a useful signal on its own: it tells you which clients pay the extra round trip.
 
 > **Tip:** connections are pooled, so restart the client pod (or wait for the idle timeout) before capturing. Otherwise you may see no handshakes at all.
 
@@ -168,7 +169,8 @@ kubectl exec -n bookinfo "$POD" -c pcap -- \
 
 # decode HBONE's port as TLS when filtering
 tshark -r hbone.pcap -d tcp.port==15008,tls -Y 'tls.handshake.type == 2' \
-  -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group
+  -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group \
+  -e tls.handshake.extensions_key_share_selected_group
 ```
 
 Clean up the debug container afterwards, as in the sidecar section.
@@ -192,7 +194,16 @@ A group mismatch usually shows up as a handshake failure alert from the side tha
 
 Offering the hybrid group protects connections only when **both** sides support it. Otherwise they quietly fall back to X25519. To guarantee PQ protection, you have to *refuse* classical-only handshakes.
 
-[Istio 1.27 added](https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/) a `pqc` value for `COMPLIANCE_POLICY`. In ambient mode it must be set on **both istiod and ztunnel**:
+[Istio 1.27 added](https://istio.io/latest/news/releases/1.27.x/announcing-1.27/change-notes/) a `pqc` value for `COMPLIANCE_POLICY`. 1.27 itself is now out of support, so use a [supported release](https://istio.io/latest/docs/releases/supported-releases/). In ambient mode it must be set on **both istiod and ztunnel**.
+
+**Prerequisite: every client of this istiod must be PQ-capable first.** `pqc` also applies to istiod's own xDS server. Once istiod enforces it, any proxy or ztunnel whose TLS stack can't offer `X25519MLKEM768` loses its xDS connection, and with it config updates. That includes older data-plane revisions left behind during a canary upgrade, and proxies in remote clusters (primary-remote or multi-primary) that connect to this istiod. Check versions before flipping the switch:
+
+```bash
+# The VERSION column shows the proxy version of every connected proxy and ztunnel
+istioctl proxy-status
+```
+
+Then enable it:
 
 ```bash
 # Sidecar mode
@@ -210,11 +221,15 @@ Per the Istio change notes, `pqc` mode:
 - **allows only `X25519MLKEM768`** for key exchange, so classical-only handshakes are rejected,
 - applies to mTLS between Envoy proxies and ztunnels, **regular TLS on both sides of Envoy proxies** (gateways included), and istiod's xDS server.
 
-The proxy configuration is set at startup, so existing sidecars keep their old settings until restarted:
+The proxy configuration is set at startup, so existing proxies keep their old settings until restarted. Restart **every** workload type that runs a proxy, not just Deployments:
 
 ```bash
 kubectl rollout restart deployment -n <namespace>
+kubectl rollout restart statefulset -n <namespace>
+kubectl rollout restart daemonset -n <namespace>
 ```
+
+Don't forget gateways in their own namespaces (for example `istio-ingress`), ambient **waypoints** (Deployments created for a `Gateway` resource with the `istio-waypoint` class), and, in ambient mode, the ztunnel DaemonSet itself. Re-run the captures from Step 1 afterwards rather than assuming.
 
 For walkthroughs, see [Solo.io's write-up](https://www.solo.io/blog/post-quantum-cryptography-istio-what-works-today-how-to-enforce) and, on OpenShift Service Mesh, [Red Hat's OSSM 3.3 PQC docs](https://docs.redhat.com/en/documentation/red_hat_openshift_service_mesh/3.3/html/installing/ossm-pqc-install).
 
@@ -234,12 +249,12 @@ Partners integrating machine-to-machine through your gateway are the most likely
 
 **The constraint comes first: `COMPLIANCE_POLICY` is an istiod-wide setting.** Turning on `pqc` enforces it on every proxy that istiod configures, **gateways included**, in the same step. You can't stage it hop by hop with that one switch. If you need the mesh enforced while the public edge still accepts classical clients, you have to separate the edge first:
 
-- **Terminate external TLS in front of the mesh.** A front proxy or cloud load balancer that you configure separately takes classical TLS from clients and opens PQ connections into the mesh. This is the simplest option.
-- **Run the public ingress under a separate control-plane revision** without `pqc`. Its connections into an enforcing mesh only work if its Envoy still *offers* the hybrid group, which holds **only if** that revision's Envoy is new enough to include `X25519MLKEM768` in its defaults **and** nothing (such as `meshConfig.tlsDefaults.ecdhCurves`) overrides the curve list for it. If either fails, the mesh rejects gateway traffic. Verify with a capture before relying on it, since you are deliberately running mixed policies.
+- **Terminate external TLS in front of the mesh.** A front proxy or cloud load balancer that you configure separately takes classical TLS from clients and opens PQ connections into the mesh. This is the simplest option. Its **upstream** (backend) TLS to the gateway must itself offer `X25519MLKEM768`, or an enforcing gateway rejects it. Some load balancers support PQ on the client-facing listener before the backend side, so check your provider's docs and confirm with a capture on the gateway pod, as in Step 1.
+- **Run the public ingress under a separate control-plane revision** without `pqc`. Its connections into an enforcing mesh only work if its Envoy still *offers* the hybrid group. The gateway-to-mesh hop is `ISTIO_MUTUAL`, which `meshConfig.tlsDefaults.ecdhCurves` doesn't touch, so this depends only on that revision's Envoy defaults: it must be new enough to include `X25519MLKEM768`. If it isn't, the mesh rejects gateway traffic. Verify with a capture before relying on it, since you are deliberately running mixed policies.
 
 ```mermaid
 graph TD
-    A["1. Observe<br/>Capture handshakes, list the groups<br/>actually negotiated per hop"] --> B["2. Upgrade<br/>Istio ≥ 1.27, base images, OpenSSL ≥ 3.5,<br/>Go ≥ 1.24, JDK 27, partner clients"]
+    A["1. Observe<br/>Capture handshakes, list the groups<br/>actually negotiated per hop"] --> B["2. Upgrade<br/>Every proxy, ztunnel and remote cluster<br/>to a supported Istio (1.27+), base images, OpenSSL ≥ 3.5,<br/>Go ≥ 1.24, JDK 27, partner clients"]
     B --> C["3. Decide the edge<br/>Front proxy or separate gateway revision<br/>if external clients still need classical TLS"]
     C --> D["4. Enforce in the mesh<br/>COMPLIANCE_POLICY=pqc<br/>(applies to every istiod-managed proxy)"]
     D --> E["5. Tighten the edge<br/>Require PQ at the front proxy, or move the<br/>gateway onto the pqc revision, once<br/>external clients are confirmed"]
@@ -263,11 +278,11 @@ Be honest about the gaps in your threat model. They are also the follow-up work.
 ## Checklist
 
 - [ ] Capture handshakes at ingress, inside the mesh, and on HBONE (port 15008, in the workload pod). Record the negotiated group for each hop.
-- [ ] Upgrade to Istio 1.27 or later.
+- [ ] Upgrade to a supported Istio release (1.27+ for `pqc`). Confirm with `istioctl proxy-status` that every proxy, ztunnel and remote cluster connected to istiod runs it.
 - [ ] Inventory external clients. Check JDK, Go, OpenSSL and Windows versions, and partner integrations.
 - [ ] Test the ingress path through every load balancer and firewall with a two-segment ClientHello.
 - [ ] Decide how the edge handles classical clients *before* enabling `pqc`, since it applies to gateways too.
-- [ ] Enforce, restart workloads, and re-capture to confirm `4588` is negotiated everywhere.
+- [ ] Enforce, restart every proxy-bearing workload (Deployments, StatefulSets, DaemonSets, gateways, waypoints, ztunnel), and re-capture to confirm `4588` is negotiated everywhere.
 - [ ] Decide on your FIPS posture, and plan for ML-DSA certificates.
 - [ ] Add transport failure reasons to access logs and alert on handshake failures after enforcing.
 

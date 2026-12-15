@@ -5,75 +5,87 @@ draft: false
 tags: ["tamper-detection", "security", "gateway", "istio", "validation", "jwt", "mtls"]
 categories: ["security"]
 author: "Service Mesh Blog"
-description: "Learn how to detect and prevent tampering of incoming traffic at the Istio Gateway layer using mTLS, JWT validation, and custom authorization policies."
+description: "Learn how to detect and prevent tampering of incoming traffic at the Istio Gateway layer using mTLS, JWT validation, signed requests via ext_authz, and authorization policies — with a realistic threat model."
 ShowToc: true
 TocOpen: false
 ---
 
 ## What is Tamper Detection?
 
-**Tamper detection** is the ability to identify when data has been modified, either intentionally by an attacker or accidentally through corruption. At the Istio Gateway layer, tamper detection protects your mesh from malicious external traffic by verifying that incoming requests haven't been altered.
+**Tamper detection** is the ability to identify when data has been modified, either by an attacker or accidentally. At the Istio Gateway, it means verifying that the things a request *claims* are true: its token, its signature, its headers. Only then do they get to influence what your services do.
 
-### Why Detect Tampering at the Gateway?
+### Start With the Right Threat Model
 
-The Istio Gateway is your mesh's **first line of defense** against external attacks:
+It's tempting to picture an attacker sitting on the wire, rewriting requests in flight. Between a client and your gateway, **TLS already prevents that**. Every TLS 1.3 record, and every TLS 1.2 record with a modern cipher suite, is protected with an AEAD cipher. An on-path attacker who flips a bit gets a failed record and a torn-down connection, not a modified request.
+
+The adversaries that matter at the gateway are different:
+
+1. **The client itself.** It can be authenticated or anonymous, malicious or compromised. It holds a valid TLS session and can send *any* bytes it wants: forged claims, headers your backends trust, replayed requests, edited bodies.
+2. **Anything that terminates TLS before your gateway.** CDNs, external load balancers, API proxies and partner integrations see plaintext. If a request crosses one of them, TLS between the client and you no longer proves the payload is what the client sent.
+3. **Stolen artifacts.** Leaked tokens, and captured signed requests that get replayed later.
+
+So gateway "tamper detection" is really about **end-to-end integrity and authenticity of application-level artifacts**: tokens signed by your IdP, requests signed by the client, nonces that can only be used once. Plus the discipline of **never trusting client-controlled input as if it came from you**.
 
 ```
 Internet Traffic
-      ↓ (untrusted!)
+      ↓ (untrusted client; TLS protects the pipe, not the intent)
 ┌─────────────────┐
-│ Istio Gateway   │ ← Tamper detection here catches problems early
+│ Istio Gateway   │ ← Verify tokens, signatures, nonces; strip trust headers
 │ (EntryPoint)    │
 └────────┬────────┘
          ↓
 ┌─────────────────┐
-│ Internal Mesh   │ ← Mesh traffic already protected by mTLS
-│ Services        │
+│ Internal Mesh   │ ← Protected by mTLS only if PeerAuthentication is STRICT
+│ Services        │   (the default is PERMISSIVE, which also accepts plaintext)
 └─────────────────┘
 ```
 
-**Key benefits of gateway-level tamper detection:**
+**Key benefits of gateway-level checks:**
 
-1. **Reject malicious traffic early**: Stop attacks before they reach your services
-2. **Reduce internal processing**: Don't waste CPU validating obviously bad requests
-3. **Attack surface reduction**: Prevent tampering before it becomes a problem
-4. **Compliance**: Many standards require detecting tampering at entry points
+1. **Reject forged or replayed requests early**, before they reach business logic
+2. **One enforcement point** for cross-cutting checks instead of re-implementing them in every service
+3. **Consistent logging** of rejected requests for detection and forensics
+4. **Compliance**: many standards require integrity controls at entry points
+
+> **Version note:** YAML uses `networking.istio.io/v1` and `security.istio.io/v1`. Examples target the classic `istio: ingressgateway` deployment via `selector`. For a Gateway API `Gateway`, attach the same policies with `targetRefs`.
 
 ---
 
 ## Tamper Detection Mechanisms
 
-Istio provides multiple mechanisms to detect tampering at the gateway layer. Each works differently and protects against different attack types.
+Istio provides several mechanisms, each protecting against a different attack.
 
 ### 1. mTLS with Client Certificates
 
-**What it does:** Ensures the client identity is verified before any payload is examined.
+**What it does:** Authenticates the *client* during the TLS handshake, before any HTTP is processed. Only clients holding a private key for a certificate issued by your CA can connect.
 
 ```
 Client with cert          Istio Gateway
    │                            │
-   │ TLS ClientHello           │
+   │ TLS ClientHello            │
    ├───────────────────────────>│
    │                            │
-   │ ServerHello + Cert        │
-   │<────────────────────────────│
+   │ ServerHello + Cert         │
+   │<───────────────────────────│
    │                            │
-   │ ClientCertificate         │
-   ├───────────────────────────>│ ← Gateway validates cert signature
+   │ ClientCertificate          │
+   │ + CertificateVerify        │
+   ├───────────────────────────>│ ← Gateway validates chain, validity, SAN, CRL
    │                            │
-   │ Handshake complete        │
+   │ Handshake complete         │
    │                            │
-   │ Encrypted request         │
-   ├───────────────────────────>│ (HMAC protects every byte)
+   │ Encrypted request          │
+   ├───────────────────────────>│ (AEAD-protected records)
 ```
 
 **Gateway Configuration with mTLS:**
 
 ```yaml
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
   name: api-gateway
+  namespace: istio-system
 spec:
   selector:
     istio: ingressgateway
@@ -83,15 +95,33 @@ spec:
       name: https
       protocol: HTTPS
     tls:
-      mode: MUTUAL  # Require client certificates
-      credentialName: gateway-ca
-      # Gateway validates:
-      # 1. Client cert is signed by trusted CA
-      # 2. Client cert not expired
-      # 3. Client cert subject matches allowlist (optional)
+      mode: MUTUAL               # Require client certificates
+      credentialName: api-gateway-mtls
+      # Only accept client certs with one of these SANs (requires MUTUAL)
+      subjectAltNames:
+      - "spiffe://partner.example.com/payments-client"
+      - "payments-client.partner.example.com"
     hosts:
     - "api.example.com"
 ```
+
+**What the `credentialName` secret must contain.** For `MUTUAL`, the secret needs the server certificate and key **and** the CA used to verify clients. Optionally it also holds a certificate revocation list. The secret lives in the gateway's namespace:
+
+```bash
+kubectl create -n istio-system secret generic api-gateway-mtls \
+  --from-file=tls.crt=server.crt \
+  --from-file=tls.key=server.key \
+  --from-file=ca.crt=client-ca.crt \
+  --from-file=ca.crl=client-ca.crl      # optional: revoked client certs
+```
+
+Alternatively, put the CA in a separate secret named `<credentialName>-cacert`. Without a CA, there is nothing to verify client certificates against.
+
+The gateway then checks:
+1. The client cert chains to a CA in `ca.crt`
+2. The cert is within its validity period
+3. Its SAN matches `subjectAltNames`, if set. Without this, *any* cert from that CA is accepted.
+4. It is not listed in `ca.crl`, if provided. Without a CRL, a stolen client cert stays valid until it expires, so keep client cert lifetimes short.
 
 **Attack Prevention:**
 
@@ -101,54 +131,54 @@ Attacker without valid cert:
 │ Attacker    │         │ Istio Gate   │
 │ (no cert)   │         │              │
 └──────┬──────┘         └──────┬───────┘
-       │ TLS ClientHello      │
-       ├─────────────────────>│
-       │                      │
-       │ ServerHello         │
-       │<─────────────────────│
-       │                      │
-       │ ClientCertificate   │
-       │ (self-signed, fake) │
-       ├─────────────────────>│
-       │                      │ Verify cert:
-       │                      │ ✗ Not signed by trusted CA
-       │                      │
-       │ TLS Alert           │
-       │<─────────────────────│ (connection rejected)
+       │ TLS ClientHello       │
+       ├──────────────────────>│
+       │                       │
+       │ ServerHello           │
+       │<──────────────────────│
+       │                       │
+       │ ClientCertificate     │
+       │ (self-signed, fake)   │
+       ├──────────────────────>│
+       │                       │ Verify cert:
+       │                       │ ✗ Not signed by trusted CA
+       │                       │
+       │ TLS Alert             │
+       │<──────────────────────│ (connection rejected)
 ```
 
 **Limitations:**
 
-- Requires all clients to have valid certificates
-- Difficult to implement for external third-party integrations
-- Client cert management overhead
+- Requires all clients to have certificates, which is difficult for browsers and many third-party integrations
+- Certificate issuance, rotation and revocation overhead
+- It proves *who* connected, not that the request content is legitimate, and it doesn't survive a TLS-terminating proxy in front of the gateway
 
 ---
 
 ### 2. JWT Signature Validation with RequestAuthentication
 
-**What it does:** Verifies that JWT tokens haven't been tampered with by checking the cryptographic signature.
+**What it does:** Verifies that a JWT was issued by your identity provider and that its header and payload haven't been modified since.
 
 ```
 Client                    Istio Gateway
    │                            │
-   │ HTTP Request              │
-   │ + JWT token               │
+   │ HTTP Request               │
+   │ + JWT token                │
    ├───────────────────────────>│
    │                            │ RequestAuthentication:
    │                            │ 1. Extract JWT from header
-   │                            │ 2. Fetch JWKS (public keys)
-   │                            │ 3. Verify signature
-   │                            │ 4. Check expiry (iat, exp)
+   │                            │ 2. Look up the key by "kid" in the JWKS
+   │                            │ 3. Verify signature with the PUBLIC key
+   │                            │ 4. Check iss, aud, exp/nbf
    │                            │
-   │ If valid: Inject claims   │
-   │ as request attributes     │
+   │ If valid: claims become    │
+   │ request.auth.* attributes  │
 ```
 
 **Gateway Configuration with JWT:**
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
   name: jwt-auth
@@ -166,60 +196,61 @@ spec:
 
 **How JWT Detects Tampering:**
 
+Tokens validated against a public `jwksUri` use an **asymmetric** algorithm: RS256 (RSA with SHA-256), PS256, or ES256 (ECDSA P-256 with SHA-256).
+
 ```
 Normal JWT:
-header.payload.signature
+base64url(header).base64url(payload).base64url(signature)
 
-If attacker modifies payload:
-header.modified_payload.signature (old signature)
+Issuer (signing):
+  signature = Sign(issuer_PRIVATE_key, header.payload)     e.g. RS256 / ES256
 
-Gateway verification:
-1. Take header + payload
-2. Compute: HMAC-SHA256(public_key, header.payload)
-3. Compare with provided signature
-4. Signature doesn't match! → Reject
+Gateway (verification):
+  1. Take the received header.payload bytes
+  2. Verify(issuer_PUBLIC_key from JWKS, header.payload, signature)
+  3. Any change to header or payload → verification fails → 401
 
-Why can't attacker forge signature?
-- Signature is computed with issuer's PRIVATE key
-- Attacker only has PUBLIC key (from JWKS)
-- Can't reverse HMAC-SHA256 to forge signature
+Why can't the attacker forge a signature?
+- Creating a valid signature requires the issuer's PRIVATE key
+- The JWKS only publishes PUBLIC keys, which can verify but not sign
 ```
+
+> **Don't confuse this with HS256.** HS256 is HMAC-SHA256, a *symmetric* MAC: the same secret both creates and verifies the tag, so whoever can verify can also forge. HS* tokens must never be verified with a key from a public JWKS. If an `oct` (symmetric) key were ever published at your `jwksUri`, anyone could mint valid tokens. Also watch for **algorithm confusion**: a verifier that trusts the token's `alg` header could be tricked into treating an RSA public key as an HMAC secret. Make sure your IdP publishes only asymmetric keys (`kty: RSA` / `EC`) with an explicit `alg`, and reject HS* tokens wherever a public JWKS is used.
 
 **Example Attack and Prevention:**
 
 ```
-Original JWT:
-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.
-eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoidmlld2VyIn0.
-signature123
+Original JWT (header decodes to {"alg":"RS256","typ":"JWT","kid":"key-2026-04"}):
+eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0yMDI2LTA0In0.
+eyJzdWIiOiJhbGljZSIsInJvbGUiOiJ2aWV3ZXIifQ.          ← {"sub":"alice","role":"viewer"}
+<RS256 signature>
 
-Attacker modifies role to "admin":
-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.
-eyJ1c2VyIjoiYWxpY2UiLCJyb2xlIjoiYWRtaW4ifQ.
-signature123  ← Old signature, still there
+Attacker edits the payload and re-encodes it:
+eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImtleS0yMDI2LTA0In0.
+eyJzdWIiOiJhbGljZSIsInJvbGUiOiJhZG1pbiJ9.            ← {"sub":"alice","role":"admin"}
+<same RS256 signature>  ← Old signature, still there
 
 Gateway verification:
-1. Decode: user=alice, role=admin
-2. Compute new signature: HMAC-SHA256(key, header.payload)
-3. New signature ≠ signature123
-4. ✗ Signature mismatch → Request rejected
-5. ✗ Role privilege escalation prevented
+1. RSA-verify(public key "key-2026-04", header.modified_payload, signature)
+2. ✗ Verification fails → 401 Unauthorized
+3. ✗ Privilege escalation prevented
 ```
 
 **Limitations:**
 
-- Requires clients to obtain JWT from trusted issuer
-- Doesn't validate request body, only token claims
+- Requires clients to obtain JWTs from a trusted issuer
+- Protects the token's claims only. It says nothing about the request body, path or other headers.
+- A *stolen* token is still valid until `exp`. Signatures detect modification, not theft.
 - Clock skew can cause false rejections
 
 ---
 
 ### 3. AuthorizationPolicy with Claim Validation
 
-**What it does:** After RequestAuthentication extracts claims, AuthorizationPolicy can validate the contents and enforce rules.
+**What it does:** After RequestAuthentication has verified the token, AuthorizationPolicy enforces rules on its claims.
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: api-authz
@@ -232,7 +263,7 @@ spec:
   rules:
   - from:
     - source:
-        requestPrincipals: ["https://auth.example.com/users/*"]  # From JWT issuer
+        requestPrincipals: ["https://auth.example.com/*"]  # Verified JWT from this issuer
     to:
     - operation:
         methods: ["GET"]
@@ -242,49 +273,45 @@ spec:
       values: ["viewer", "editor"]  # Only these roles allowed
     - key: request.auth.claims[org]
       values: ["acme-corp"]  # Only this org
-    - key: request.auth.claims[exp]
-      values: ["*"]  # Token must have expiry claim
 ```
 
-**Tamper Detection in Action:**
+Some notes on what *not* to put here:
 
-```
-Attacker intercepts and modifies JWT claims
-(even though signature is still invalid):
+- **Don't add `request.auth.claims[exp]`, `iat` or other numeric claims.** Claim matching only supports claims of type string or list of string, so a numeric claim is not something you can reliably match, and the rule may simply never match. Expiry is already enforced by RequestAuthentication.
+- **Don't add `request.auth.claims[aud]`.** RequestAuthentication's `audiences` already rejects tokens for other audiences.
+- **Require `requestPrincipals`.** RequestAuthentication accepts requests *without* a token (they just have no identity). It's this `from.source.requestPrincipals` that turns "no token" into a 403.
 
-Original claim: {"org": "acme-corp", "role": "viewer"}
-Modified claim: {"org": "evil-corp", "role": "admin"}
-
-Even if somehow signature passed (it won't):
-AuthorizationPolicy checks:
-1. org == "acme-corp"? No, it's "evil-corp" → DENY
-2. Even if org matched, role == "viewer|editor"? No → DENY
-
-Defense in depth: Multiple layers reject tampering
-```
+Claim conditions are an authorization control, not a tamper-detection one. A modified token never gets this far, because it fails signature verification with a 401. What claim rules add is limiting what a *legitimately signed* token may do.
 
 ---
 
 ### 4. Custom Validation with ext_authz
 
-**What it does:** For complex tamper detection beyond JWT, use a custom authorization server.
+**What it does:** For integrity checks that go beyond the token, such as signed request bodies or one-time nonces, delegate the decision to an external authorization server.
+
+Register the provider in your **install configuration**, either IstioOperator `spec.meshConfig` or the istiod Helm chart's `meshConfig` values. Istio reads mesh config from the `istio` ConfigMap (or `istio-<revision>`), and the installer regenerates that ConfigMap, so manual edits to it are lost on the next upgrade.
 
 ```yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: mesh-config
-  namespace: istio-system
-data:
-  mesh: |
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  meshConfig:
     extensionProviders:
-    - name: ext-authz-server
+    - name: signed-request-authz
       envoyExtAuthzGrpc:
-        service: ext-authz.default.svc.cluster.local
+        service: signed-request-authz.tamper-authz.svc.cluster.local
         port: 9000
-        timeout: 5s
----
-apiVersion: security.istio.io/v1beta1
+        timeout: 2s
+        failOpen: false
+        statusOnError: "503"
+        includeRequestBodyInCheck:   # without this, the auth server sees NO body
+          maxRequestBytes: 65536     # larger bodies → 413
+          allowPartialMessage: false # never authorize on a truncated body
+          packAsBytes: true          # exact bytes in raw_body (needed for HMAC)
+```
+
+```yaml
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: ext-authz-policy
@@ -295,63 +322,93 @@ spec:
       istio: ingressgateway
   action: CUSTOM
   provider:
-    name: ext-authz-server
+    name: signed-request-authz
   rules:
   - to:
     - operation:
         paths: ["/api/v1/*"]
 ```
 
-**Custom Tamper Detection Logic:**
+The body is only sent if `includeRequestBodyInCheck` is configured; otherwise `HttpRequest.body` is empty. Response-header options like `headersToDownstreamOnDeny` exist only on the HTTP provider (`envoyExtAuthzHttp`). With gRPC, your `CheckResponse` sets headers directly.
+
+**Custom Tamper Detection Logic** (Go, abridged):
 
 ```go
-// Custom ext_authz server
-func Authorize(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
-    // Extract request details
-    headers := req.Attributes.Request.Http.Headers
-    body := req.Attributes.Request.Http.Body
-    
-    // Detect tampering:
-    
-    // 1. Check Content-Length matches actual body
-    contentLength := headers["content-length"]
-    if len(body) != parsedLength {
-        return Deny("Content-Length mismatch - likely tampered")
+// Request signature scheme: the client sends
+//   X-Client-Id:  identifies which shared secret was used
+//   X-Timestamp:  unix seconds
+//   X-Nonce:      random, single-use
+//   X-Signature:  hex(HMAC-SHA256(client_secret, canonical))
+// where canonical = method + "\n" + path + "\n" + timestamp + "\n" + nonce + "\n" + hex(SHA256(body))
+func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
+    hr := req.GetAttributes().GetRequest().GetHttp()
+    h := hr.GetHeaders()                         // keys are lowercased
+    clientID := h["x-client-id"]                 // selects the per-client secret
+
+    sig, ts, nonce := h["x-signature"], h["x-timestamp"], h["x-nonce"]
+    if sig == "" || ts == "" || nonce == "" || clientID == "" { // signature is MANDATORY
+        return deny(401, "missing request signature"), nil
     }
-    
-    // 2. Verify request signature if client provided one
-    if signature := headers["x-request-signature"]; signature != "" {
-        computed := HMAC-SHA256(secret_key, body)
-        if signature != computed {
-            return Deny("Request signature invalid - content tampered")
-        }
+
+    // 1. Freshness: reject anything outside a ±5 minute window
+    t, err := strconv.ParseInt(ts, 10, 64)
+    if err != nil || abs(time.Now().Unix()-t) > 300 {
+        return deny(401, "stale or invalid timestamp"), nil
     }
-    
-    // 3. Check for suspicious patterns
-    if containsSQLInjection(body) || containsXSS(body) {
-        return Deny("Tampered request detected - malicious payload")
+
+    // 2. Integrity + authenticity: recompute the MAC over method, path, timestamp,
+    //    nonce and the exact body bytes (raw_body because packAsBytes: true)
+    //    (path is the request target as sent, including any query string)
+    secret, ok := s.secretFor(clientID)
+    if !ok {
+        return deny(401, "unknown client"), nil
     }
-    
-    // 4. Validate request freshness (nonce/timestamp)
-    if isReplay(req) {
-        return Deny("Replay attack detected")
+    bodyHash := sha256.Sum256(hr.GetRawBody())
+    canonical := strings.Join([]string{hr.GetMethod(), hr.GetPath(), ts, nonce,
+        hex.EncodeToString(bodyHash[:])}, "\n")
+    mac := hmac.New(sha256.New, secret)
+    mac.Write([]byte(canonical))
+    expected := hex.EncodeToString(mac.Sum(nil))
+    if !hmac.Equal([]byte(sig), []byte(expected)) {   // constant-time compare
+        return deny(401, "request signature invalid"), nil
     }
-    
-    return Allow()
+
+    // 3. Replay: claim the nonce atomically (see Scenario 4). Only after the MAC
+    //    verified, so attackers can't burn other clients' nonces.
+    if res := s.claimNonce(ctx, clientID, nonce); res != nonceFresh {
+        return res.denyResponse(), nil
+    }
+
+    return allow(), nil
 }
 ```
+
+Points worth calling out:
+
+- **The signature is mandatory.** A check like `if signature != "" { verify }` can be bypassed by deleting the header.
+- **The MAC covers method, path, timestamp and nonce**, not just the body. Otherwise an attacker can replay a signed body against another endpoint, or swap in a fresh nonce.
+- **`hmac.Equal`** compares in constant time. `!=` on strings leaks how many leading bytes matched.
+- **No Content-Length checks.** Envoy's HTTP codec already enforces message framing, and the client chooses Content-Length anyway, so comparing it with the body proves nothing.
+- Pattern matching for SQL injection or XSS is a WAF concern, not tamper detection, so it doesn't belong in this check.
 
 ---
 
 ## Real-World Attack Scenarios and Prevention
 
-### Scenario 1: Header Injection Attack
+### Scenario 1: Client-Supplied Trust Headers
+
+The real risk here isn't an attacker *injecting* headers into someone else's request in flight; TLS prevents that. The risk is that **any client can send any header**. If a backend grants privileges because it sees `X-Admin: true`, `X-User-Id: 42` or `X-Forwarded-User: alice`, then every client is an admin.
 
 #### Gateway Enforcement Configuration
 
+The fix has two parts:
+
+1. **Backends derive privilege only from verified identity**: the JWT (verified at the gateway or again in the backend), or headers the gateway itself sets *after* verification.
+2. **The gateway strips internal trust headers** from every incoming request, so a client-sent copy never reaches a backend.
+
 ```yaml
 # Step 1: Define Gateway
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
   name: secure-gateway
@@ -371,8 +428,8 @@ spec:
     - "api.example.com"
 
 ---
-# Step 2: Route traffic
-apiVersion: networking.istio.io/v1beta1
+# Step 2: Route traffic, stripping internal trust headers on EVERY route
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
   name: api-routes
@@ -383,40 +440,46 @@ spec:
   gateways:
   - secure-gateway
   http:
-  - route:
+  - headers:
+      request:
+        remove:
+        - x-admin
+        - x-user-id
+        - x-forwarded-user
+        - x-auth-user
+        - x-jwt-payload
+    route:
     - destination:
-        host: api-service
+        host: api-service.default.svc.cluster.local
         port:
           number: 8080
+```
 
----
-# Step 3: Block malicious headers AT GATEWAY
-apiVersion: security.istio.io/v1beta1
+`headers.request.remove` applies per HTTP route, so repeat it on every route in every VirtualService bound to the gateway. If you add routes often, enforce this with a policy check in CI. Keep the list in sync with whatever headers your backends and ext_authz servers treat as trusted.
+
+**Optional tripwire.** You can additionally *deny* requests carrying these headers. This is a **denylist**, not a control: any header name you forgot gets through. Its value is as a detection signal, since legitimate clients never send these headers, so a hit is worth an alert.
+
+```yaml
+# Step 3 (optional): Tripwire — reject and log requests that try to set trust headers
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
-  name: block-header-injection
+  name: trust-header-tripwire
   namespace: istio-system
 spec:
   selector:
     matchLabels:
-      istio: ingressgateway  # Applies to gateway, not services
+      istio: ingressgateway
   action: DENY
   rules:
-  # DENY any request with X-Admin header
   - when:
     - key: request.headers[x-admin]
       values: ["*"]
-  # DENY any request with X-Bypass-Auth header
   - when:
-    - key: request.headers[x-bypass-auth]
+    - key: request.headers[x-user-id]
       values: ["*"]
-  # DENY any request with X-Privilege header
   - when:
-    - key: request.headers[x-privilege]
-      values: ["*"]
-  # DENY any request with X-Impersonate header
-  - when:
-    - key: request.headers[x-impersonate]
+    - key: request.headers[x-forwarded-user]
       values: ["*"]
 ```
 
@@ -424,59 +487,39 @@ spec:
 
 ```mermaid
 graph TD
-    A["Request arrives at Gateway<br/>POST /api/users<br/>X-Admin: true ← Injected!"] --> B["TLS Handshake<br/>at ingressgateway:443"]
-    B --> C["Extract Headers<br/>X-Admin, Authorization, etc."]
-    C --> D["AuthorizationPolicy<br/>Evaluation at Gateway"]
-    D --> E{"Check: X-Admin<br/>header exists?"}
-    E -->|YES| F["Rule Matched<br/>Action: DENY"]
-    E -->|NO| G["Continue to Allow Rules"]
-    F --> H["🚫 Reject Request<br/>403 Forbidden"]
-    H --> I["⛔ Never reaches<br/>api-service"]
-    
+    A["Client request<br/>POST /api/users<br/>X-Admin: true ← client-controlled"] --> B["TLS termination<br/>at ingressgateway:443"]
+    B --> C["AuthorizationPolicy (DENY tripwire)<br/>optional"]
+    C -->|"trust header present"| F["🚫 403 + alert"]
+    C -->|"no trust header"| D["JWT verification<br/>+ ALLOW policies"]
+    D --> E["VirtualService route<br/>remove: x-admin, x-user-id, ..."]
+    E --> G["Backend sees only<br/>verified identity"]
+
     style A fill:#ff6b6b
     style F fill:#ff6b6b
-    style H fill:#ff6b6b
-    style I fill:#ff6b6b
     style B fill:#4ecdc4
     style C fill:#4ecdc4
     style D fill:#4ecdc4
+    style E fill:#4ecdc4
+    style G fill:#51cf66
 ```
 
 ```
-Legitimate request:
-
-POST /api/users HTTP/1.1
+Client sends:
 POST /api/users HTTP/1.1
 Authorization: Bearer eyJhbGc...
+X-Admin: true               ← set by the client itself
 Content-Type: application/json
-User-Agent: legitimate-app/1.0
 
-{
-  "name": "John",
-  "email": "john@example.com"
-}
+{"name": "John", "email": "john@example.com"}
 
 
-Attacker intercepts and injects:
-POST /api/users HTTP/1.1
-Authorization: Bearer eyJhbGc...
-X-Admin: true               ← Injected!
-Content-Type: application/json
-User-Agent: legitimate-app/1.0
+At the gateway:
+1. JWT is verified (RequestAuthentication) and required (AuthorizationPolicy)
+2. Tripwire (if enabled) sees X-Admin → 403, alert fires
+3. Without the tripwire, the route removes X-Admin before forwarding
+4. Backend authorizes based on the verified JWT subject/claims only
 
-{
-  "name": "John",
-  "email": "john@example.com"
-}
-
-
-Gateway Detection with AuthorizationPolicy:
-1. RequestAuthentication extracts JWT claims
-2. AuthorizationPolicy validates: source.requestPrincipals matches
-3. Policy checks specific headers (allowlist)
-4. Custom header "X-Admin" not in allowlist → DENY
-
-Prevention: ✓ Injected header rejected
+Prevention: ✓ Client-supplied trust headers never reach the backend
 ```
 
 ### Scenario 2: JWT Token Modification
@@ -485,7 +528,7 @@ Prevention: ✓ Injected header rejected
 
 ```yaml
 # Step 1: Define Gateway
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
   name: jwt-gateway
@@ -506,7 +549,7 @@ spec:
 
 ---
 # Step 2: Validate JWT signature at Gateway
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
   name: jwt-signature-validation
@@ -517,14 +560,13 @@ spec:
       istio: ingressgateway  # Applies to gateway
   jwtRules:
   - issuer: "https://auth.example.com"
-    jwksUri: "https://auth.example.com/.well-known/jwks.json"
+    jwksUri: "https://auth.example.com/.well-known/jwks.json"   # asymmetric keys only
     audiences:
-    - "api.example.com"
-    # Gateway will verify signature before forwarding
+    - "api.example.com"   # aud is enforced here
 
 ---
-# Step 3: Enforce authorization with claims validation at Gateway
-apiVersion: security.istio.io/v1beta1
+# Step 3: Require a verified token and enforce claims — ONE rule, so from/to/when are AND'd
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: jwt-claims-validation
@@ -535,7 +577,6 @@ spec:
       istio: ingressgateway  # Applies only to gateway
   action: ALLOW
   rules:
-  # Only allow authenticated requests with valid signature
   - from:
     - source:
         requestPrincipals: ["https://auth.example.com/*"]
@@ -543,19 +584,14 @@ spec:
     - operation:
         paths: ["/api/v1/*"]
     when:
-    # Validate claims extracted from JWT
     - key: request.auth.claims[role]
       values: ["viewer", "editor"]  # Only these roles allowed
     - key: request.auth.claims[org]
       values: ["acme-corp"]  # Only this organization
-    - key: request.auth.claims[aud]
-      values: ["api.example.com"]  # Correct audience
-    - key: request.auth.claims[exp]
-      values: ["*"]  # Token must have expiry claim
 
 ---
 # Step 4: Route to backend
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
   name: api-routes
@@ -568,7 +604,7 @@ spec:
   http:
   - route:
     - destination:
-        host: api-service
+        host: api-service.default.svc.cluster.local
         port:
           number: 8080
 ```
@@ -577,29 +613,23 @@ spec:
 
 ```mermaid
 graph TD
-    A["Request with JWT Token<br/>role: admin, org: evil-corp<br/>Signature: abc123"] --> B["TLS Handshake<br/>at Gateway"]
+    A["Request with JWT<br/>payload edited: role: admin<br/>original RS256 signature"] --> B["TLS termination<br/>at Gateway"]
     B --> C["Extract JWT<br/>from Authorization Header"]
-    C --> D["RequestAuthentication<br/>Signature Verification"]
-    D --> E["Fetch JWKS<br/>from Issuer"]
-    E --> F["Extract Claims<br/>role: admin<br/>org: evil-corp"]
-    F --> G["Recompute HMAC-SHA256<br/>public_key, modified_payload"]
-    G --> H{"Computed HMAC<br/>== Received HMAC?<br/>xyz789 == abc123?"}
-    H -->|NO| I["🚫 REJECT<br/>Signature Mismatch"]
-    H -->|YES| J["Extract Claims<br/>for Authorization"]
-    I --> K["403 Forbidden<br/>Stop at Gateway"]
+    C --> D["RequestAuthentication"]
+    D --> E["Select public key<br/>by kid from JWKS"]
+    E --> G["RSA/ECDSA verify<br/>(public key, header.payload, signature)"]
+    G --> H{"Signature<br/>valid?"}
+    H -->|NO| I["🚫 401 Unauthorized<br/>Stop at Gateway"]
+    H -->|YES| J["Claims available<br/>as request.auth.claims"]
     J --> L["AuthorizationPolicy<br/>Claims Validation"]
     L --> M{"role in<br/>[viewer,<br/>editor]?"}
-    M -->|NO| N["🚫 DENY<br/>Privilege Escalation"]
+    M -->|NO| K["🚫 403 Forbidden"]
     M -->|YES| O{"org ==<br/>acme-corp?"}
-    O -->|NO| P["🚫 DENY<br/>Wrong Organization"]
+    O -->|NO| K
     O -->|YES| Q["✓ Route to Backend"]
-    N --> K
-    P --> K
-    
+
     style A fill:#ff6b6b
     style I fill:#ff6b6b
-    style N fill:#ff6b6b
-    style P fill:#ff6b6b
     style K fill:#ff6b6b
     style D fill:#4ecdc4
     style L fill:#4ecdc4
@@ -611,49 +641,49 @@ graph TD
 ```
 Original token payload:
 {
-  "user_id": "12345",
+  "sub": "12345",
   "role": "viewer",
   "org": "acme-corp",
   "iat": 1712859600,
   "exp": 1712863200
 }
 
-Signature: hmac_sha256(header.payload, private_key) = abc123def456
+Signature: RS256-Sign(issuer_private_key, header.payload)
 
 Attacker's modification:
 {
-  "user_id": "99999",     ← Changed!
+  "sub": "99999",          ← Changed!
   "role": "admin",         ← Privilege escalation
   "org": "acme-corp",
   "iat": 1712859600,
   "exp": 2000000000        ← Extended expiry!
 }
 
-Signature: abc123def456    ← Attacker reuses old signature
+Signature: <unchanged>     ← Attacker reuses old signature
 
 
 Gateway Detection:
-1. RequestAuthentication verifies signature:
-   - Compute: hmac_sha256(modified_header.modified_payload, public_key)
-   - Result: xyz789uvw012
-   - Compare: xyz789uvw012 ≠ abc123def456
-   
-2. ✗ Signature mismatch → Token rejected immediately
+1. RequestAuthentication verifies the signature with the issuer's PUBLIC key
+   over the received (modified) header.payload
+2. ✗ Verification fails → 401 Unauthorized, request never reaches AuthorizationPolicy
 
 Why can't attacker forge new signature?
-- Signature requires PRIVATE key (only auth server has it)
-- Attacker only has PUBLIC key (from JWKS endpoint)
-- Can't reverse HMAC-SHA256
-- Attack fails before reaching services
+- Signing requires the issuer's PRIVATE key (only the IdP has it)
+- The JWKS endpoint publishes PUBLIC keys, which can only verify
+- (This is exactly why HS256 / "oct" keys must never be served from a public JWKS)
 ```
 
 ### Scenario 3: Request Body Tampering
 
+When does body tampering actually happen if TLS protects the pipe? When there is **a party between the signer and your gateway that sees plaintext**: a partner's integration platform, a CDN or API proxy, a message relay, or a compromised client-side component. A client-side signature over the request lets the gateway verify that the body is exactly what the key holder signed.
+
 #### Gateway Enforcement Configuration
+
+The auth server runs in its **own sidecar-injected namespace**, not in `istio-system`. `istio-system` is a privileged control-plane namespace that is usually not injected, so gateway→authz traffic, which carries bodies and credentials, would travel in plaintext.
 
 ```yaml
 # Step 1: Define Gateway
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
   name: payment-gateway
@@ -673,74 +703,130 @@ spec:
     - "api.example.com"
 
 ---
-# Step 2: Configure custom ext_authz provider in mesh config
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: istio
-  namespace: istio-system
-data:
-  mesh: |
-    extensionProviders:
-    - name: body-tampering-authz
-      envoyExtAuthzGrpc:
-        service: body-authz.istio-system.svc.cluster.local
-        port: 9000
-        timeout: 2s
-        headersToDownstreamOnDeny:
-        - x-tampering-detected
-        headersToDownstreamOnAllow:
-        - x-body-verified
+# Step 2: Register the provider in your IstioOperator / Helm meshConfig
+# (shown in "Custom Validation with ext_authz" above):
+#   name: signed-request-authz
+#   envoyExtAuthzGrpc:
+#     service: signed-request-authz.tamper-authz.svc.cluster.local
+#     port: 9000
+#     timeout: 2s
+#     failOpen: false
+#     statusOnError: "503"
+#     includeRequestBodyInCheck:
+#       maxRequestBytes: 65536
+#       allowPartialMessage: false
+#       packAsBytes: true
 
 ---
-# Step 3: Deploy ext_authz server at gateway namespace
+# Step 3: Dedicated, injected namespace for the auth server
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tamper-authz
+  labels:
+    istio-injection: enabled
+---
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: tamper-authz
+spec:
+  mtls:
+    mode: STRICT
+
+---
+# Step 4: Deploy the ext_authz server
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: body-authz-server
-  namespace: istio-system
+  name: signed-request-authz
+  namespace: tamper-authz
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app: body-authz
+      app: signed-request-authz
   template:
     metadata:
       labels:
-        app: body-authz
+        app: signed-request-authz
     spec:
+      serviceAccountName: signed-request-authz
       containers:
       - name: authz
-        image: body-tampering-authz:latest
+        image: registry.example.com/signed-request-authz:1.0.0
         ports:
         - containerPort: 9000
         env:
-        - name: PAYMENT_SECRET_KEY
+        - name: CLIENT_KEYS_FILE          # per-client HMAC secrets, mounted from a Secret
+          value: /etc/authz/keys.json
+        - name: REDIS_ADDR
+          value: "redis-nonce.tamper-authz.svc.cluster.local:6379"
+        - name: REDIS_PASSWORD
           valueFrom:
             secretKeyRef:
-              name: payment-secret
-              key: secret-key
+              name: redis-nonce-auth
+              key: password
+        volumeMounts:
+        - name: client-keys
+          mountPath: /etc/authz
+          readOnly: true
+      volumes:
+      - name: client-keys
+        secret:
+          secretName: signed-request-client-keys
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: signed-request-authz
+  namespace: tamper-authz
 
 ---
-# Step 4: Service for ext_authz
+# Step 5: Service for ext_authz
 apiVersion: v1
 kind: Service
 metadata:
-  name: body-authz
-  namespace: istio-system
+  name: signed-request-authz
+  namespace: tamper-authz
 spec:
   selector:
-    app: body-authz
+    app: signed-request-authz
   ports:
-  - port: 9000
+  - name: grpc
+    port: 9000
     targetPort: 9000
 
 ---
-# Step 5: Enforce custom body validation at gateway
-apiVersion: security.istio.io/v1beta1
+# Step 6: Only the ingress gateway may call the auth server
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
-  name: body-tampering-protection
+  name: allow-gateway-only
+  namespace: tamper-authz
+spec:
+  selector:
+    matchLabels:
+      app: signed-request-authz
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        # adjust to your gateway's service account
+        principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+    to:
+    - operation:
+        ports: ["9000"]
+
+---
+# Step 7: Enforce signature verification at the gateway.
+# Prefix matches (trailing *) and NO method restriction: /api/payment, /api/payment/,
+# /api/payment/v2, /api/payments and PUT/PATCH/DELETE are all checked.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: signed-request-protection
   namespace: istio-system
 spec:
   selector:
@@ -748,17 +834,15 @@ spec:
       istio: ingressgateway  # Applies to gateway
   action: CUSTOM
   provider:
-    name: body-tampering-authz
+    name: signed-request-authz
   rules:
   - to:
     - operation:
-        methods: ["POST"]
-        paths: ["/api/transfer", "/api/payment"]
-        # Any POST to payment endpoints goes through ext_authz
+        paths: ["/api/transfer*", "/api/payment*"]
 
 ---
-# Step 6: Route to backend
-apiVersion: networking.istio.io/v1beta1
+# Step 8: Route to backend
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
   name: payment-routes
@@ -772,37 +856,35 @@ spec:
   - match:
     - uri:
         prefix: "/api/payment"
+    - uri:
+        prefix: "/api/transfer"
     route:
     - destination:
-        host: payment-service
+        host: payment-service.payments.svc.cluster.local
         port:
           number: 8080
 ```
+
+**Scope the CUSTOM policy at least as wide as the routes.** A request that no CUSTOM policy matches is **not checked at all**. If the policy covered only an exact `POST /api/payment` while the route used `prefix: /api/payment`, then `/api/payment/v2`, `/api/payments`, a trailing `/`, or a `PUT` would all reach the backend unsigned. Using `*` prefix matches with no method filter makes the policy a superset of the routes. If *every* mutating API must be signed, go further: `paths: ["/*"]` with a short list of exact `notPaths`. Paths are matched after Istio's path normalization, which does not change case, so `/API/payment` doesn't match. Make sure your backend doesn't serve it case-insensitively either.
 
 #### How It Works at Gateway
 
 ```mermaid
 graph TD
-    A["POST /api/transfer<br/>amount: 10000 ← Tampered!<br/>X-Request-Signature: sig_abc123"] --> B["TLS Handshake<br/>at Gateway"]
-    B --> C["AuthorizationPolicy<br/>action: CUSTOM"]
-    C --> D["Forward to ext_authz<br/>in istio-system"]
-    D --> E["ext_authz Server<br/>Receives CheckRequest"]
-    E --> F["Extract Body<br/>amount: 10000"]
-    F --> G["Extract Header<br/>X-Request-Signature: sig_abc123"]
-    G --> H["Compute HMAC-SHA256<br/>secret_key, body"]
-    H --> I["Original amount=100<br/>Expected HMAC = abc123"]
-    I --> J["Actual amount=10000<br/>Computed HMAC = xyz789"]
-    J --> K{"Signature Match?<br/>xyz789 == abc123?"}
-    K -->|NO| L["🚫 MISMATCH<br/>Body Tampered"]
-    K -->|YES| M["✓ Signature Valid<br/>Route to Service"]
-    L --> N["Return PERMISSION_DENIED"]
-    N --> O["Envoy Rejects<br/>at Gateway"]
-    O --> P["403 Forbidden<br/>x-tampering-detected: true"]
-    
+    A["POST /api/transfer<br/>amount: 10000 ← modified after signing<br/>X-Signature, X-Timestamp, X-Nonce"] --> B["TLS termination<br/>at Gateway"]
+    B --> C["AuthorizationPolicy<br/>action: CUSTOM (path matches)"]
+    C --> D["Envoy buffers body<br/>(≤ maxRequestBytes, else 413)"]
+    D --> E["CheckRequest to ext_authz<br/>in tamper-authz (mTLS)"]
+    E --> F{"Signature headers<br/>present?"}
+    F -->|NO| L["🚫 401<br/>missing signature"]
+    F -->|YES| G["Recompute HMAC over<br/>method, path, ts, nonce, SHA256(body)"]
+    G --> K{"hmac.Equal?"}
+    K -->|NO| N["🚫 401<br/>signature invalid"]
+    K -->|YES| M["✓ Allow<br/>(then nonce check, Scenario 4)"]
+
     style A fill:#ff6b6b
     style L fill:#ff6b6b
     style N fill:#ff6b6b
-    style P fill:#ff6b6b
     style C fill:#4ecdc4
     style D fill:#4ecdc4
     style E fill:#4ecdc4
@@ -812,241 +894,173 @@ graph TD
 **Attack Description:**
 
 ```
-Original request:
+Original request (signed by the client):
 POST /api/transfer HTTP/1.1
-X-Request-Signature: sig_abc123
-Content-Length: 47
+X-Timestamp: 1712859600
+X-Nonce: 7f9c2ba4e88f827d
+X-Signature: hex(HMAC-SHA256(key, "POST\n/api/transfer\n1712859600\n7f9c2ba4e88f827d\n" + hex(SHA256(body))))
 
-{
-  "amount": 100,
-  "destination": "account-123"
-}
+{"amount": 100, "destination": "account-123"}
 
 
-Attacker modifies amount:
+Intermediary modifies the amount:
 POST /api/transfer HTTP/1.1
-X-Request-Signature: sig_abc123  ← Original signature
-Content-Length: 47
+X-Timestamp: 1712859600
+X-Nonce: 7f9c2ba4e88f827d
+X-Signature: <unchanged>
 
-{
-  "amount": 10000,               ← Tampered!
-  "destination": "account-123"
-}
+{"amount": 10000, "destination": "account-123"}   ← Tampered!
 
 
-Custom ext_authz Detection:
-1. Extract X-Request-Signature: sig_abc123
-2. Compute HMAC-SHA256(secret_key, body):
-   - With tampered body: sig_xyz789
-3. Compare: sig_abc123 ≠ sig_xyz789
-4. ✗ Body modified → Request rejected
+ext_authz Detection:
+1. All three signature headers present ✓
+2. Recompute HMAC with the tampered body → different value
+3. hmac.Equal(received, computed) == false
+4. ✗ 401 — request rejected at the gateway
 
-Or if signature missing:
-1. Content-Length claims: 47 bytes
-2. Actual body: 48 bytes (extra 0 in amount field)
-3. ✗ Content-Length mismatch → Request rejected
+If the attacker strips X-Signature instead:
+1. Signature is mandatory → ✗ 401 "missing request signature"
 ```
 
 ### Scenario 4: Replay Attack
 
+A captured, validly signed request can be resent as-is: the signature still verifies. Replay protection needs **freshness** (timestamp) and **uniqueness** (nonce), and both must be covered by the signature. Otherwise the attacker just replaces them with fresh values.
+
+This lives in the **same** ext_authz server as Scenario 3, because the nonce check has to happen *after* the signature check on the same request. Doing it in one provider also avoids depending on support for multiple CUSTOM providers on one workload, which older Istio releases lacked.
+
 #### Gateway Enforcement Configuration
 
 ```yaml
-# Step 1: Define Gateway
-apiVersion: networking.istio.io/v1beta1
-kind: Gateway
-metadata:
-  name: replay-protected-gateway
-  namespace: istio-system
-spec:
-  selector:
-    istio: ingressgateway
-  servers:
-  - port:
-      number: 443
-      name: https
-      protocol: HTTPS
-    tls:
-      mode: SIMPLE
-      credentialName: gateway-cert
-    hosts:
-    - "api.example.com"
-
----
-# Step 2: Deploy Redis for nonce storage (shared state)
+# Step 1: Redis for nonce storage, in the same injected namespace, with AUTH
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: redis-cache
-  namespace: istio-system
+  name: redis-nonce
+  namespace: tamper-authz
 spec:
-  replicas: 1
+  replicas: 1      # demo only — see "Availability" below
   selector:
     matchLabels:
-      app: redis
+      app: redis-nonce
   template:
     metadata:
       labels:
-        app: redis
+        app: redis-nonce
     spec:
+      serviceAccountName: redis-nonce
       containers:
       - name: redis
         image: redis:7-alpine
         ports:
         - containerPort: 6379
-        command: ["redis-server"]
-        args: ["--appendonly", "yes"]  # Persistence
-
----
-# Step 3: Redis Service
-apiVersion: v1
-kind: Service
-metadata:
-  name: redis-cache
-  namespace: istio-system
-spec:
-  selector:
-    app: redis
-  ports:
-  - port: 6379
-
----
-# Step 4: Configure ext_authz provider in mesh config
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: istio
-  namespace: istio-system
-data:
-  mesh: |
-    extensionProviders:
-    - name: replay-detection-authz
-      envoyExtAuthzGrpc:
-        service: replay-authz.istio-system.svc.cluster.local
-        port: 9000
-        timeout: 2s
-
----
-# Step 5: Deploy replay detection ext_authz server
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: replay-detection-authz
-  namespace: istio-system
-spec:
-  replicas: 2
-  selector:
-    matchLabels:
-      app: replay-authz
-  template:
-    metadata:
-      labels:
-        app: replay-authz
-    spec:
-      containers:
-      - name: authz
-        image: replay-detection-authz:latest
-        ports:
-        - containerPort: 9000
         env:
-        - name: REDIS_URL
-          value: "redis://redis-cache:6379"
-        - name: NONCE_TTL_SECONDS
-          value: "3600"
-
+        - name: REDIS_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: redis-nonce-auth
+              key: password
+        command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$REDIS_PASSWORD\""]
 ---
-# Step 6: Service for ext_authz
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: redis-nonce
+  namespace: tamper-authz
+---
 apiVersion: v1
 kind: Service
 metadata:
-  name: replay-authz
-  namespace: istio-system
+  name: redis-nonce
+  namespace: tamper-authz
 spec:
   selector:
-    app: replay-authz
+    app: redis-nonce
   ports:
-  - port: 9000
+  - name: tcp-redis
+    port: 6379
 
 ---
-# Step 7: Enforce replay protection at gateway
-apiVersion: security.istio.io/v1beta1
+# Step 2: Only the auth server may talk to Redis (mTLS identity, STRICT namespace)
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
-  name: replay-attack-protection
-  namespace: istio-system
+  name: redis-allow-authz-only
+  namespace: tamper-authz
 spec:
   selector:
     matchLabels:
-      istio: ingressgateway  # Applies to gateway
-  action: CUSTOM
-  provider:
-    name: replay-detection-authz
+      app: redis-nonce
+  action: ALLOW
   rules:
-  - to:
+  - from:
+    - source:
+        principals: ["cluster.local/ns/tamper-authz/sa/signed-request-authz"]
+    to:
     - operation:
-        methods: ["POST"]
-        paths: ["/api/transfer", "/api/payment"]
-        # All mutations go through replay detection
+        ports: ["6379"]
 
----
-# Step 8: Route to backend
-apiVersion: networking.istio.io/v1beta1
-kind: VirtualService
-metadata:
-  name: transaction-routes
-  namespace: istio-system
-spec:
-  hosts:
-  - "api.example.com"
-  gateways:
-  - replay-protected-gateway
-  http:
-  - match:
-    - uri:
-        prefix: "/api"
-    route:
-    - destination:
-        host: transaction-service
-        port:
-          number: 8080
+# Step 3: The CUSTOM policy and routes from Scenario 3 already cover
+# /api/transfer* and /api/payment* — no second provider is needed.
 ```
+
+Traffic between the auth server and Redis is encrypted by the mesh (STRICT mTLS in `tamper-authz`), and Redis requires a password. If Redis lives outside the mesh, for example a managed service, enable Redis TLS and AUTH instead.
 
 #### How It Works at Gateway
 
 **Attack Description:**
 
 ```
-Attacker captures valid request:
+Attacker captures a valid signed request:
 
 POST /api/payment HTTP/1.1
-X-Nonce: nonce_12345
 X-Timestamp: 1712859600
+X-Nonce: 3d1f8c0e9a7b4f21
+X-Signature: <valid HMAC over method, path, timestamp, nonce, body hash>
 Authorization: Bearer eyJhbGc...
 
-{
-  "amount": 50,
-  "recipient": "store-xyz"
-}
+{"amount": 50, "recipient": "store-xyz"}
 
-Attacker replays same request multiple times to:
-- Charge customer multiple times
+Attacker replays the same request to:
+- Charge the customer multiple times
 - Create duplicate orders
-- Drain account
+- Drain an account
 
 
-Gateway Detection with RequestAuthentication:
-1. Extract X-Nonce, X-Timestamp
-2. Check: is timestamp recent? (within 5 minutes)
-3. Check: have we seen nonce_12345 before?
-4. If timestamp too old or nonce seen: ✗ Replay attack
+Gateway Detection (ext_authz, after the signature has verified):
+1. Timestamp within ±5 minutes?            otherwise ✗ 401 (stale)
+2. Atomically claim the nonce:
+     SET nonce:<client-id>:3d1f8c0e9a7b4f21 1 NX EX 600
+   → OK    : first use → allow
+   → nil   : already used → ✗ 409/401 "replay detected"
+   → error : Redis unavailable → ✗ 503 (fail CLOSED)
 
-Or with custom ext_authz:
-Store seen nonces in Redis:
-if redis.exists("nonce:nonce_12345"):
-    return Deny("Replay attack - nonce already used")
-redis.setex("nonce:nonce_12345", 3600)  # Expire after 1 hour
-return Allow()
+Changing the nonce or timestamp doesn't help the attacker:
+both are inside the signed canonical string, so the HMAC no longer verifies.
 ```
+
+```go
+func (s *Server) claimNonce(ctx context.Context, clientID, nonce string) nonceResult {
+    // One atomic command — no check-then-set race between concurrent replays.
+    // TTL must be >= the timestamp acceptance window (here 2 × 300s).
+    ok, err := s.redis.SetNX(ctx, "nonce:"+clientID+":"+nonce, 1, 600*time.Second).Result()
+    switch {
+    case err != nil:
+        return nonceUnavailable // → deny with 503: fail closed
+    case !ok:
+        return nonceReplayed    // → deny: replay
+    default:
+        return nonceFresh
+    }
+}
+```
+
+Why these details matter:
+
+- **Atomicity.** `EXISTS` followed by `SETEX` is a race. Two concurrent copies of the same request can both see "not exists" and both pass. `SET ... NX EX` checks and stores in one step.
+- **Signed nonce and timestamp.** If they're not in the MAC, they're just headers the attacker can change.
+- **Fail closed.** If Redis is down, the server cannot know whether a nonce was used, so it denies with 503 (combined with `failOpen: false` and `statusOnError: "503"` on the provider). Decide this deliberately; failing open turns a Redis outage into a replay window.
+- **Availability.** A single Redis replica is a single point of failure. With fail-closed, a Redis outage blocks payments. With persistence lost on restart, replays inside the window become possible again. For production, use a replicated or managed Redis, and keep the timestamp window short so the nonce store stays small.
+- **RequestAuthentication can't do this.** It validates JWTs. It has no notion of request nonces or timestamps, and no shared state. Replay detection needs ext_authz (or the backend).
 
 ---
 
@@ -1055,10 +1069,11 @@ return Allow()
 ### Step 1: Enable mTLS at Gateway
 
 ```yaml
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
   name: secure-gateway
+  namespace: istio-system
 spec:
   selector:
     istio: ingressgateway
@@ -1069,14 +1084,17 @@ spec:
       protocol: HTTPS
     tls:
       mode: MUTUAL
-      credentialName: gateway-cert
+      credentialName: api-gateway-mtls   # tls.crt, tls.key, ca.crt (+ optional ca.crl)
+      subjectAltNames:
+      - "payments-client.partner.example.com"
     hosts:
     - "api.example.com"
 ---
-apiVersion: networking.istio.io/v1beta1
+apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
   name: secure-routes
+  namespace: istio-system
 spec:
   hosts:
   - "api.example.com"
@@ -1086,17 +1104,22 @@ spec:
   - match:
     - uri:
         prefix: "/api/v1"
+    headers:
+      request:
+        remove: ["x-admin", "x-user-id", "x-forwarded-user", "x-auth-user", "x-jwt-payload"]
     route:
     - destination:
-        host: api-service
+        host: api-service.default.svc.cluster.local
         port:
           number: 8080
 ```
 
+This is the same `api-gateway-mtls` secret created in [mTLS with Client Certificates](#1-mtls-with-client-certificates). Unlike the `SIMPLE` examples' `gateway-cert`, it must also include the client CA.
+
 ### Step 2: Add JWT Validation
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
   name: jwt-auth
@@ -1114,8 +1137,10 @@ spec:
 
 ### Step 3: Enforce Authorization with Claims
 
+Put everything in **one rule**. ALLOW rules are OR'd. A second rule with only a `when` block and no `from`/`to` would allow *any* path and method for any token that satisfies it, which defeats the first rule.
+
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: api-authz
@@ -1126,136 +1151,176 @@ spec:
       istio: ingressgateway
   action: ALLOW
   rules:
-  # Only allow authenticated requests
   - from:
     - source:
-        requestPrincipals: ["https://auth.example.com/*"]
+        requestPrincipals: ["https://auth.example.com/*"]   # verified JWT required
     to:
     - operation:
         methods: ["GET", "POST"]
         paths: ["/api/v1/*"]
-  # Additional claim validation
-  - when:
-    - key: request.auth.claims[exp]
-      values: ["*"]  # Token must have expiry
-    - key: request.auth.claims[aud]
-      values: ["api.example.com"]  # Correct audience
+    when:
+    - key: request.auth.claims[org]
+      values: ["acme-corp"]
 ```
+
+`aud` is enforced by RequestAuthentication's `audiences`, and `exp` by JWT validation itself, so neither appears here.
 
 ### Step 4: Test Tampering Detection
 
 ```bash
-# Valid request with JWT
-curl -X GET https://api.example.com/api/v1/data \
-  -H "Authorization: Bearer $VALID_TOKEN"
-# Result: 200 OK ✓
+# Helpers: base64url without padding
+b64url_decode() { local s; s=$(tr '_-' '/+'); while [ $(( ${#s} % 4 )) -ne 0 ]; do s="$s="; done; printf '%s' "$s" | base64 -d; }
+b64url_encode() { base64 | tr '+/' '-_' | tr -d '=\n'; }
 
-# Request with modified JWT
-MODIFIED_TOKEN=$(echo $VALID_TOKEN | sed 's/viewer/admin/')
-curl -X GET https://api.example.com/api/v1/data \
-  -H "Authorization: Bearer $MODIFIED_TOKEN"
-# Result: 403 Forbidden (signature invalid) ✓
+# Valid request with JWT
+curl -s -o /dev/null -w '%{http_code}\n' https://api.example.com/api/v1/data \
+  -H "Authorization: Bearer $VALID_TOKEN"
+# 200
+
+# Tampered JWT: decode the payload, change the role, re-encode, keep the old signature.
+# (A plain `sed s/viewer/admin/` on the token does nothing — the payload is base64url-encoded.)
+IFS=. read -r H P S <<< "$VALID_TOKEN"
+P2=$(printf '%s' "$P" | b64url_decode | jq -c '.role = "admin"' | b64url_encode)
+curl -s -o /dev/null -w '%{http_code}\n' https://api.example.com/api/v1/data \
+  -H "Authorization: Bearer $H.$P2.$S"
+# 401 — signature verification failed (RequestAuthentication)
 
 # Request without JWT
-curl -X GET https://api.example.com/api/v1/data
-# Result: 403 Forbidden (unauthenticated) ✓
+curl -s -o /dev/null -w '%{http_code}\n' https://api.example.com/api/v1/data
+# 403 — no request principal, so no ALLOW rule matches
 
-# Request with tampered header (if custom validation)
-curl -X GET https://api.example.com/api/v1/data \
-  -H "Authorization: Bearer $VALID_TOKEN" \
-  -H "X-Admin: true"  # Not in allowlist
-# Result: 403 Forbidden (unauthorized header) ✓
+# Client-supplied trust header
+curl -s -o /dev/null -w '%{http_code}\n' https://api.example.com/api/v1/data \
+  -H "Authorization: Bearer $VALID_TOKEN" -H "X-Admin: true"
+# 403 if the tripwire DENY policy is installed; otherwise 200 and the backend never sees X-Admin
+
+# Bypass tests for the signed-request policy: every one of these must be rejected (401)
+for p in /api/payment /api/payment/ /api/payment/v2 /api/payments; do
+  for m in POST PUT PATCH; do
+    printf '%s %s -> ' "$m" "$p"
+    curl -s -o /dev/null -w '%{http_code}\n' -X "$m" "https://api.example.com$p" \
+      -H "Authorization: Bearer $VALID_TOKEN" -d '{"amount":1}'
+  done
+done
 ```
+
+Run the same requests from your CI against a staging gateway whenever policies change. A policy that silently stops matching is the most common way these controls fail.
 
 ---
 
 ## Monitoring and Alerting
 
-```yaml
-# Prometheus scrape config for gateway metrics
-- job_name: 'istio-gateway'
-  static_configs:
-  - targets: ['ingressgateway:15000']
+**Scraping.** Don't scrape port 15000. That's the Envoy **admin** port, which should never be exposed. Istio's default setup annotates pods so Prometheus scrapes the merged endpoint on **15020** (`/stats/prometheus`: Envoy, agent and app metrics). To scrape Envoy alone, use **15090** at `/stats/prometheus`.
 
-# Useful metrics:
-istio_requests_total{response_code="403"}  # Rejected requests
-istio_request_duration_milliseconds        # Auth check latency
-envoy_ssl_handshake_failure               # mTLS failures
-envoy_http_downstream_rq_xx               # Request counts by code
-```
-
-**Alert Rules:**
+**Include the Envoy stats you need.** Istio exports only a subset of Envoy's own stats by default. Add the TLS, ext_authz and RBAC families to the gateway with `proxyStatsMatcher`, e.g. on the gateway pod template:
 
 ```yaml
-- alert: HighTamperDetectionRate
-  expr: rate(istio_requests_total{response_code="403"}[5m]) > 1
-  for: 5m
+metadata:
   annotations:
-    summary: "High number of tampered requests detected"
-    description: "{{ $value }} requests/sec rejected at gateway"
-
-- alert: MTLSHandshakeFailed
-  expr: rate(envoy_ssl_handshake_failure[5m]) > 0.1
-  for: 5m
-  annotations:
-    summary: "High TLS handshake failure rate"
-    description: "Possible attack or certificate issues"
+    proxy.istio.io/config: |
+      proxyStatsMatcher:
+        inclusionRegexps:
+        - ".*ssl.*"
+        - ".*ext_authz.*"
+        - ".*rbac.*"
 ```
+
+The stats that matter:
+
+| Envoy stat | What it tells you |
+|------------|-------------------|
+| `listener.<addr>.ssl.fail_verify_error` | Client cert failed CA verification (unknown CA, expired, revoked) |
+| `listener.<addr>.ssl.fail_verify_san` | Client cert valid but SAN not in `subjectAltNames` |
+| `listener.<addr>.ssl.fail_verify_no_cert` | Client presented no certificate on a MUTUAL listener |
+| `listener.<addr>.ssl.connection_error` | Handshake failures of any kind |
+| `cluster.<route target cluster>.ext_authz.denied` / `.error` | Signature/replay denials, and auth server failures |
+| `http.<stat_prefix>.rbac.denied` | AuthorizationPolicy denials |
+
+Check the exact names on your gateway before writing queries:
+
+```bash
+kubectl exec deploy/istio-ingressgateway -n istio-system -- \
+  pilot-agent request GET stats | grep -E 'ssl\.(fail_verify|connection_error)|ext_authz\.|rbac\.'
+kubectl exec deploy/istio-ingressgateway -n istio-system -- \
+  curl -s localhost:15090/stats/prometheus | grep -E 'ssl|ext_authz|rbac' | head
+```
+
+**Alert on the breakdown, not the raw 403 rate.** Most 403s are ordinary authorization denials, such as a user hitting an endpoint their role doesn't cover. They aren't attacks. Split by response code and response flags:
+
+```yaml
+- alert: GatewayJwtRejectionsSpike        # 401: invalid/forged/expired tokens
+  expr: sum(rate(istio_requests_total{source_workload="istio-ingressgateway", response_code="401"}[5m])) > 1
+  for: 5m
+  annotations:
+    summary: "Spike in rejected tokens at the gateway"
+
+- alert: GatewayExtAuthzDenials           # UAEX = denied by the external authorization service
+  expr: sum(rate(istio_requests_total{source_workload="istio-ingressgateway", response_flags="UAEX"}[5m])) > 0.5
+  for: 5m
+  annotations:
+    summary: "Signed-request / replay checks are rejecting requests"```
+
+Ordinary AuthorizationPolicy denials (403 with no `UAEX` flag) are worth a dashboard, not a tamper alert. Tripwire hits can't be told apart from them in `istio_requests_total`. Alert on them from the access logs instead, matching `rbac_access_denied_matched_policy[...]` entries that name the `trust-header-tripwire` policy.
+
+For per-request detail, enable gateway access logs with `%RESPONSE_CODE_DETAILS%`. It distinguishes `rbac_access_denied_matched_policy[...]` (which policy denied), JWT authentication failures, and ext_authz denials. Adjust the `source_workload` label to match your gateway deployment's name.
 
 ---
 
 ## Best Practices
 
 1. **Defense in Depth**
-   - Combine mTLS + JWT + AuthorizationPolicy
+   - Combine mTLS + JWT + AuthorizationPolicy, and add signed requests where an intermediary could see plaintext
    - Don't rely on a single mechanism
-   - Use custom ext_authz for critical paths
+   - Strip client-supplied trust headers at the gateway; derive privilege only from verified identity
 
 2. **Certificate Management**
-   - Keep gateway certificates valid and rotated
-   - Use Istio's automatic cert-manager integration
+   - Keep gateway certificates valid and rotated (cert-manager can manage the `credentialName` secrets)
+   - Include `ca.crt` for MUTUAL, use `subjectAltNames` to pin which clients are accepted, and publish a CRL or keep client certs short-lived
    - Monitor certificate expiry
 
 3. **JWT Best Practices**
-   - Use JWKS endpoint for key rotation
-   - Validate audience ("aud" claim)
-   - Check expiry ("exp" claim)
-   - Verify issuer ("iss" claim)
+   - Use asymmetric algorithms (RS256/PS256/ES256) with a JWKS endpoint; never publish symmetric (`oct`) keys
+   - Validate audience (`audiences`) and issuer
+   - Require a verified token in AuthorizationPolicy (`requestPrincipals`)
+   - Publish new signing keys in the JWKS before using them
 
-4. **Rate Limiting**
-   - Combine tamper detection with rate limiting
-   - Slower attack attempts even if tamper detection fails
-   - Protect against brute force token forgery
+4. **Scope CUSTOM Policies Defensively**
+   - Prefer `/*` with narrow `notPaths`, or prefix matches that cover every route, and no method filter
+   - Test bypass variants (trailing slash, sub-paths, other methods)
 
-5. **Logging and Monitoring**
-   - Log all rejected requests with reasons
-   - Alert on tamper detection spikes
-   - Track certificate validation failures
-   - Monitor JWT expiry and rotation
+5. **Run Auth Infrastructure in the Mesh**
+   - Dedicated, injected namespace with STRICT mTLS
+   - ALLOW only the gateway identity to reach ext_authz, and only ext_authz to reach its datastore
+   - Fail closed, and return 503 on auth-infrastructure errors so outages are distinguishable from denials
 
-6. **Clock Synchronization**
+6. **Logging and Monitoring**
+   - Access-log `%RESPONSE_CODE_DETAILS%` for every rejected request
+   - Alert on 401s and ext_authz denials separately from ordinary 403s
+   - Track TLS verification failures
+
+7. **Clock Synchronization**
    - Ensure all nodes have synchronized clocks (NTP)
-   - JWT expiry validation depends on accurate time
+   - JWT expiry and request timestamps depend on accurate time
    - Clock skew causes false rejections
 
 ---
 
 ## Summary
 
-Tamper detection at the Istio Gateway layer provides critical protection:
+Tamper detection at the Istio Gateway is about verifying what clients present, not about the wire (TLS already protects that):
 
-- **mTLS with client certificates**: Verifies client identity cryptographically
-- **JWT signature validation**: Ensures token claims haven't been modified
-- **AuthorizationPolicy**: Validates claims and enforces authorization rules
-- **Custom ext_authz**: Complex tampering detection for specialized use cases
+- **mTLS with client certificates**: cryptographically authenticates the client (with the right CA, SAN pinning, and revocation)
+- **JWT signature validation**: proves token claims came from your IdP, unmodified (asymmetric keys only)
+- **AuthorizationPolicy**: requires a verified identity and limits what it may do
+- **Custom ext_authz**: verifies request signatures and single-use nonces
 
-Each mechanism detects different types of tampering:
-- Header injection → AuthorizationPolicy
-- Token modification → JWT signature validation
-- Request body tampering → ext_authz with HMAC
-- Replay attacks → ext_authz with nonce/timestamp
+Each mechanism addresses a different risk:
+- Client-supplied trust headers → strip at the gateway; backends trust verified identity only
+- Token modification → JWT signature validation (401)
+- Request body tampering by an intermediary → mandatory HMAC over method, path, timestamp, nonce and body via ext_authz
+- Replay attacks → signed timestamp + atomic nonce claim via ext_authz, failing closed
 
-Implement defense in depth: combine multiple mechanisms for the strongest protection against attacks at your mesh boundary.
+Implement defense in depth, test the bypass cases, and monitor the specific rejection signals rather than raw 403 rates.
 
 ---
 

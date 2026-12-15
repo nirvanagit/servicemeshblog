@@ -60,13 +60,15 @@ sequenceDiagram
     end
 ```
 
-Each step in this flow has a corresponding metric. Together they tell you the complete story of configuration health.
+Each step in this flow has a corresponding metric. Together they tell you the complete story of configuration health. One caveat up front: istiod's latency metrics stop when istiod finishes *sending* a push. The proxy's ACK or NACK, and the time Envoy takes to apply the config, are tracked separately (by rejection metrics and `istioctl proxy-status`).
+
+All metric names, types, and labels in this post were checked against `pilot/pkg/xds/monitoring.go`, `pkg/xds/monitoring.go`, and `security/pkg/server/ca/monitoring.go` on istio/istio master (December 2026). Queries that use `{app="istiod"}` assume your Prometheus scrape config copies pod labels onto the series, as the `labelmap` rule for `__meta_kubernetes_pod_label_(.+)` in Istio's sample Prometheus addon (`samples/addons/prometheus.yaml`) does. If yours does not, select on `job` or `namespace`/`pod` instead.
 
 ---
 
 ## Golden Signal 1: Latency (Configuration Push Time)
 
-**What it measures:** How long it takes for istiod to process a configuration change and push the updated xDS config to all affected sidecars.
+**What it measures:** How long it takes for istiod to process a configuration change and send the updated xDS config to the affected proxies.
 
 This is the single most important control plane metric. If push latency is high, your deployments, traffic shifts, and security policy changes all have a hidden delay.
 
@@ -74,10 +76,11 @@ This is the single most important control plane metric. If push latency is high,
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `pilot_xds_push_time` | Histogram | Time to compute and push an xDS update |
-| `pilot_proxy_convergence_time` | Histogram | Total time from config change to proxy receiving the update |
-| `pilot_debounce_time` | Histogram | Time spent debouncing config changes before triggering a push |
-| `pilot_proxy_queue_time` | Histogram | Time a push spends waiting in the push queue |
+| `pilot_xds_push_time` | Histogram | Time to generate and send **one xDS type to one proxy**, labeled by `type` (cds, lds, rds, eds, ...) |
+| `pilot_proxy_convergence_time` | Histogram | Time from the config change (start of the push request) until istiod has finished **sending** every required type to a proxy. Recorded per proxy, at send time, not on ACK |
+| `pilot_debounce_time` | Histogram | Time from the first change entering debounce until the merged push is queued (includes push context init) |
+| `pilot_pushcontext_init_seconds` | Histogram | Time to rebuild istiod's global push context for a full push |
+| `pilot_proxy_queue_time` | Histogram | Time a proxy waits in the push queue before a worker picks it up |
 
 **How these metrics relate:**
 
@@ -101,12 +104,12 @@ graph LR
 **PromQL queries:**
 
 ```promql
-# P99 xDS push time
+# P99 xDS push time (per proxy, per xDS type)
 histogram_quantile(0.99,
   sum(rate(pilot_xds_push_time_bucket[5m])) by (le)
 )
 
-# P99 total convergence time (config change → proxy updated)
+# P99 convergence time (config change → istiod finished sending to the proxy)
 histogram_quantile(0.99,
   sum(rate(pilot_proxy_convergence_time_bucket[5m])) by (le)
 )
@@ -137,17 +140,19 @@ histogram_quantile(0.50,
   annotations:
     summary: "istiod xDS push P99 >10s — sidecars are receiving stale config"
 
-# Alert: Total convergence time exceeds 30 seconds
+# Alert: Convergence time exceeds 20 seconds.
+# The highest finite bucket is 30s, so histogram_quantile can never return
+# more than 30: a "> 30" threshold would never fire. Stay below the top bucket.
 - alert: SlowConfigConvergence
   expr: |
     histogram_quantile(0.99,
       sum(rate(pilot_proxy_convergence_time_bucket[5m])) by (le)
-    ) > 30
+    ) > 20
   for: 5m
   labels:
     severity: critical
   annotations:
-    summary: "Config convergence P99 >30s — config changes are severely delayed"
+    summary: "Config convergence P99 >20s — config changes are severely delayed"
 
 # Alert: Push queue backlog
 - alert: XDSPushQueueBacklog
@@ -167,8 +172,10 @@ histogram_quantile(0.50,
 | Metric | Healthy | Degraded | Critical |
 |--------|---------|----------|----------|
 | P99 push time | < 2s | 2–10s | > 10s |
-| P99 convergence | < 5s | 5–30s | > 30s |
+| P99 convergence | < 5s | 5–20s | > 20s |
 | P99 queue time | < 1s | 1–5s | > 5s |
+
+These thresholds are starting points from experience, not Istio-published targets. Tune them against your own baseline.
 
 If push times are high, the likely causes are:
 - Too many proxies for one istiod replica
@@ -186,8 +193,8 @@ If push times are high, the likely causes are:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `pilot_xds_pushes` | Counter | Total xDS pushes, labeled by type (cds, lds, eds, rds) |
-| `pilot_xds` | Gauge | Number of connected xDS clients (sidecars) |
+| `pilot_xds_pushes` | Counter | xDS pushes, counted **once per proxy per type**. The `type` label covers `cds`, `lds`, `rds`, `eds`, ... and also `cds_senderr`, `lds_senderr`, `rds_senderr`, `eds_senderr` for failed sends |
+| `pilot_xds` | Gauge | xDS clients connected **to this istiod replica**, labeled by proxy `version`: sidecars, gateways, waypoints, ztunnels, and proxyless gRPC clients alike |
 | `pilot_services` | Gauge | Total services known to istiod |
 | `pilot_virt_services` | Gauge | Total VirtualService objects |
 | `pilot_xds_config_size_bytes` | Histogram | Size of xDS config pushed to each proxy |
@@ -195,11 +202,17 @@ If push times are high, the likely causes are:
 **PromQL queries:**
 
 ```promql
-# xDS pushes per second, by type
-sum(rate(pilot_xds_pushes[5m])) by (type)
+# xDS pushes per second, by type (successful pushes only)
+sum(rate(pilot_xds_pushes{type!~".*_senderr"}[5m])) by (type)
 
-# Number of connected sidecars
-pilot_xds
+# Failed sends, by type
+sum(rate(pilot_xds_pushes{type=~".*_senderr"}[5m])) by (type)
+
+# Pushes per connected proxy per second (comparable across mesh sizes)
+sum(rate(pilot_xds_pushes{type!~".*_senderr"}[5m])) / sum(pilot_xds)
+
+# Number of connected xDS clients, mesh-wide (sum across istiod replicas)
+sum(pilot_xds)
 
 # Total services in the mesh
 pilot_services
@@ -210,38 +223,55 @@ histogram_quantile(0.99,
 )
 
 # Push rate trending (should be steady, spikes = config churn)
-sum(rate(pilot_xds_pushes[5m]))
+sum(rate(pilot_xds_pushes{type!~".*_senderr"}[5m]))
 ```
 
 **What to alert on:**
 
 ```yaml
-# Alert: Number of connected proxies dropped
+# Alert: Number of connected proxies dropped (mesh-wide).
+# Sum across replicas: per-pod series disappear during istiod rollouts, and
+# proxies rebalance between replicas, so a per-replica comparison pages falsely.
+# The "> 50" guard avoids paging on tiny meshes.
 - alert: ConnectedProxiesDrop
   expr: |
-    pilot_xds < (pilot_xds offset 10m) * 0.8
+    sum(pilot_xds) < sum(pilot_xds offset 10m) * 0.8
+    and sum(pilot_xds offset 10m) > 50
   for: 5m
   labels:
     severity: critical
   annotations:
-    summary: "Connected proxy count dropped >20% — sidecars may be disconnecting"
+    summary: "Connected proxy count dropped >20% — proxies may be disconnecting"
 
-# Alert: Excessive push rate (config churn)
+# Alert: Excessive push rate (config churn), normalized per connected proxy.
+# A single endpoint change produces roughly one push per proxy, so a fixed
+# absolute threshold means different things at 50 and 5,000 proxies.
+# The threshold is illustrative: baseline it on your own mesh.
 - alert: ExcessiveXDSPushRate
   expr: |
-    sum(rate(pilot_xds_pushes[5m])) > 100
+    sum(rate(pilot_xds_pushes{type!~".*_senderr"}[5m])) / sum(pilot_xds) > 1
   for: 10m
   labels:
     severity: warning
   annotations:
-    summary: "istiod pushing >100 xDS updates/sec — check for config flapping"
+    summary: "istiod pushing >1 xDS update/sec per proxy — check for config flapping"
+
+# Alert: istiod failing to send pushes
+- alert: XDSPushSendErrors
+  expr: |
+    sum(rate(pilot_xds_pushes{type=~".*_senderr"}[5m])) > 0
+  for: 10m
+  labels:
+    severity: warning
+  annotations:
+    summary: "istiod is failing to send xDS pushes to some proxies"
 ```
 
 **What to watch for:**
 
-- **Push rate spikes** correlate with config changes. A steady background push rate of 1-10/sec is normal (endpoint updates from pod scaling). Spikes of 100+/sec suggest config flapping or a runaway operator.
+- **Push rate spikes** correlate with config changes. Because `pilot_xds_pushes` counts one push per proxy per type, the absolute rate scales with mesh size: with 1,000 proxies, a single endpoint change produces on the order of 1,000 pushes. Watch the per-proxy rate, and look for sustained spikes that suggest config flapping or a runaway operator. Keep `*_senderr` out of the volume panel and alert on it separately.
 - **Config size** growing over time indicates config bloat. Large configs increase push time and proxy memory. Use `Sidecar` resources to limit which services each proxy knows about.
-- **Connected proxy count** should match your expected pod count. A drop means sidecars are disconnecting — check for istiod restarts, network issues, or OOM kills.
+- **Connected proxy count** (`sum(pilot_xds)`) counts every xDS client: sidecars, gateways, waypoints, ztunnels (one per node), and proxyless gRPC. It does *not* equal your pod count, especially in ambient mode, where hundreds of pods may sit behind one ztunnel per node. Compare it against an expectation per client type; `istioctl proxy-status` lists each connected client and its type. A sudden drop means clients are disconnecting: check for istiod restarts, network issues, or OOM kills.
 
 ---
 
@@ -255,14 +285,14 @@ sum(rate(pilot_xds_pushes[5m]))
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `pilot_xds_cds_reject` | Counter | CDS updates rejected by proxies |
-| `pilot_xds_lds_reject` | Counter | LDS updates rejected by proxies |
-| `pilot_xds_eds_reject` | Counter | EDS updates rejected by proxies |
-| `pilot_xds_rds_reject` | Counter | RDS updates rejected by proxies |
+| `pilot_total_xds_rejects` | Counter | xDS responses rejected by proxies, labeled by `type`. **Use this for rates and alerts** |
+| `pilot_xds_cds_reject` | Gauge | CDS rejections, labeled by `node` (proxy) and `err`. Kept for backward compatibility; use it to see *which* proxy rejected *what*, not for rates |
+| `pilot_xds_lds_reject` | Gauge | Same, for LDS |
+| `pilot_xds_eds_reject` | Gauge | Same, for EDS |
+| `pilot_xds_rds_reject` | Gauge | Same, for RDS |
 | `pilot_total_xds_internal_errors` | Counter | Internal errors in istiod's xDS server |
-| `pilot_total_xds_rejects` | Counter | Total xDS rejections across all types |
-| `pilot_conflict_inbound_listener` | Gauge | Port conflicts in listener configuration |
-| `pilot_conflict_outbound_listener_http_over_current_tcp` | Gauge | Protocol detection conflicts |
+| `pilot_conflict_inbound_listener` | Gauge | Port conflicts in inbound listener configuration |
+| `pilot_conflict_outbound_listener_tcp_over_current_tcp` | Gauge | Outbound TCP listener conflicts |
 | `galley_validation_failed` | Counter | Config validation failures at admission time |
 
 **PromQL queries:**
@@ -271,18 +301,22 @@ sum(rate(pilot_xds_pushes[5m]))
 # Total xDS rejections per second
 sum(rate(pilot_total_xds_rejects[5m]))
 
-# Rejections by type (which xDS resource is being rejected)
-sum(rate(pilot_xds_cds_reject[5m]))  # Cluster config rejected
-sum(rate(pilot_xds_lds_reject[5m]))  # Listener config rejected
-sum(rate(pilot_xds_eds_reject[5m]))  # Endpoint config rejected
-sum(rate(pilot_xds_rds_reject[5m]))  # Route config rejected
+# Rejections per second, by xDS type
+sum(rate(pilot_total_xds_rejects[5m])) by (type)
+
+# Which proxies have rejected config, and with which error (table panel).
+# These are gauges keyed by node and err: read them, don't rate() them.
+pilot_xds_lds_reject > 0
+pilot_xds_cds_reject > 0
+pilot_xds_rds_reject > 0
+pilot_xds_eds_reject > 0
 
 # Internal errors in istiod (bugs or resource exhaustion)
 sum(rate(pilot_total_xds_internal_errors[5m]))
 
 # Listener conflicts (common cause of subtle routing bugs)
 pilot_conflict_inbound_listener
-pilot_conflict_outbound_listener_http_over_current_tcp
+pilot_conflict_outbound_listener_tcp_over_current_tcp
 
 # Config validation failures at admission
 sum(rate(galley_validation_failed[5m]))
@@ -323,11 +357,11 @@ sum(rate(galley_validation_failed[5m]))
 
 **Debugging rejections:**
 
-When you see xDS rejections, check the istiod logs for the NACK details:
+When you see xDS rejections, check the istiod logs for the NACK details. istiod logs a NACK as `ADS:<TYPE>: ACK ERROR <proxy> <code>:<message>` (the word "NACK" does not appear), so grep for `ACK ERROR`:
 
 ```bash
-# Find which proxies are rejecting config
-kubectl logs deploy/istiod -n istio-system | grep -i "nack"
+# Find which proxies are rejecting config (all istiod replicas, full log)
+kubectl logs -n istio-system -l app=istiod --tail=-1 | grep "ACK ERROR"
 
 # Check a specific proxy's sync status
 istioctl proxy-status
@@ -356,21 +390,31 @@ Common causes of rejections:
 
 | Metric | Type | Description |
 |--------|------|-------------|
-| `process_cpu_seconds_total` | Counter | istiod CPU usage |
-| `go_memstats_alloc_bytes` | Gauge | istiod heap memory |
+| `container_cpu_usage_seconds_total` | Counter | istiod container CPU usage (cAdvisor; container name `discovery`) |
+| `container_memory_working_set_bytes` | Gauge | istiod container working set: what the kernel compares against the memory limit for OOM kills (cAdvisor) |
+| `go_memstats_alloc_bytes` | Gauge | Live Go heap only. Useful for leak hunting, not for OOM risk |
 | `go_goroutines` | Gauge | Number of goroutines (proxy connection pressure) |
-| `pilot_xds` | Gauge | Connected proxies (primary scaling dimension) |
+| `pilot_xds` | Gauge | Connected xDS clients per replica (one scaling dimension) |
 | `citadel_server_csr_count` | Counter | Certificate signing requests |
 | `citadel_server_success_cert_issuance_count` | Counter | Successful cert issuances |
-| `citadel_server_csr_parsing_err_count` | Counter | Failed CSR parsing |
+| `citadel_server_csr_sign_err_count` | Counter | CSRs that failed at signing |
 
 **PromQL queries:**
 
 ```promql
-# istiod CPU usage (cores)
-rate(process_cpu_seconds_total{app="istiod"}[5m])
+# istiod CPU usage as a fraction of the CPU request, per pod
+# (cAdvisor + kube-state-metrics)
+sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="istio-system", container="discovery"}[5m]))
+/
+sum by (pod) (kube_pod_container_resource_requests{namespace="istio-system", container="discovery", resource="cpu"})
 
-# istiod memory (MB)
+# istiod working set as a fraction of the memory limit, per pod
+# (only meaningful if you set a memory limit; the chart sets none by default)
+sum by (pod) (container_memory_working_set_bytes{namespace="istio-system", container="discovery"})
+/
+sum by (pod) (kube_pod_container_resource_limits{namespace="istio-system", container="discovery", resource="memory"})
+
+# Live Go heap (MB), for leak hunting
 go_memstats_alloc_bytes{app="istiod"} / 1024 / 1024
 
 # Goroutine count (scales with connected proxies)
@@ -380,64 +424,85 @@ go_goroutines{app="istiod"}
 sum(rate(citadel_server_success_cert_issuance_count[5m]))
 
 # CSR failures (certificate rotation problems)
-sum(rate(citadel_server_csr_parsing_err_count[5m]))
+sum(rate(citadel_server_csr_sign_err_count[5m]))
++ sum(rate(citadel_server_id_extraction_err_count[5m]))
++ sum(rate(citadel_server_csr_parsing_err_count[5m]))
 
-# Ratio: proxies per istiod replica (sizing metric)
-pilot_xds / count(up{app="istiod"})
+# Ratio: connected xDS clients per healthy istiod replica (sizing metric).
+# sum() first: pilot_xds carries per-pod and version labels that would
+# never match the unlabeled right-hand side.
+sum(pilot_xds) / count(up{app="istiod"} == 1)
 ```
 
 **What to alert on:**
 
 ```yaml
-# Alert: istiod CPU is saturated
+# Alert: istiod CPU above 80% of its request
 - alert: IstiodHighCPU
   expr: |
-    rate(process_cpu_seconds_total{app="istiod"}[5m]) > 0.8
+    sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="istio-system", container="discovery"}[5m]))
+    /
+    sum by (pod) (kube_pod_container_resource_requests{namespace="istio-system", container="discovery", resource="cpu"})
+    > 0.8
   for: 10m
   labels:
     severity: warning
   annotations:
-    summary: "istiod CPU utilization >80% — consider scaling istiod replicas"
+    summary: "istiod {{ $labels.pod }} CPU >80% of request — consider scaling istiod replicas"
 
-# Alert: istiod memory pressure
+# Alert: istiod working set near its memory limit (OOM risk)
 - alert: IstiodHighMemory
   expr: |
-    go_memstats_alloc_bytes{app="istiod"} > 2 * 1024 * 1024 * 1024
+    sum by (pod) (container_memory_working_set_bytes{namespace="istio-system", container="discovery"})
+    /
+    sum by (pod) (kube_pod_container_resource_limits{namespace="istio-system", container="discovery", resource="memory"})
+    > 0.85
   for: 10m
   labels:
     severity: warning
   annotations:
-    summary: "istiod memory usage >2GB — check for config bloat or proxy count"
+    summary: "istiod {{ $labels.pod }} working set >85% of memory limit — check for config bloat or proxy count"
 
 # Alert: Certificate signing failures
 - alert: CertSigningFailures
   expr: |
-    sum(rate(citadel_server_csr_parsing_err_count[5m])) > 0
+    sum(rate(citadel_server_csr_sign_err_count[5m]))
+    + sum(rate(citadel_server_id_extraction_err_count[5m]))
+    > 0
   for: 5m
   labels:
     severity: critical
   annotations:
     summary: "Certificate signing failures — mTLS certificate rotation may be broken"
 
-# Alert: Too many proxies per istiod (scaling threshold)
+# Alert: Many xDS clients per istiod replica (illustrative threshold;
+# derive yours from convergence and queue time, see sizing below)
 - alert: IstiodOverloaded
   expr: |
-    pilot_xds / count(up{app="istiod"}) > 1000
+    sum(pilot_xds) / count(up{app="istiod"} == 1) > 1000
   for: 5m
   labels:
     severity: warning
   annotations:
-    summary: "istiod managing >1000 proxies per replica — consider horizontal scaling"
+    summary: "istiod managing >1000 xDS clients per replica — consider horizontal scaling"
 ```
+
+A note on memory: istiod imports `automemlimit`, which sets `GOMEMLIMIT` to 90% of the container's cgroup memory limit, so the Go GC works harder as it approaches a limit. Without a limit (the chart default sets only requests), there is no OOM ceiling to measure against, and working set vs. *node* capacity is what matters.
 
 **Sizing guidance:**
 
-| Cluster Size | istiod Replicas | CPU (per replica) | Memory (per replica) |
+There is no reliable "proxies per replica" number. istiod's load depends on the number of services and config objects *in each proxy's scope*, multiplied by the rate of change (endpoint and config churn), at least as much as on the raw proxy count. Istio's own [performance and scalability page](https://istio.io/latest/docs/ops/deployment/performance-and-scalability/) says istiod's CPU and memory "scale with the amount of configurations and possible system states" and does not publish a per-proxy sizing table.
+
+The table below is **illustrative only**: a starting point for a mesh with moderate churn and `Sidecar` scoping in place, not a sourced recommendation.
+
+| Cluster Size (illustrative) | istiod Replicas | CPU (per replica) | Memory (per replica) |
 |-------------|----------------|-------------------|---------------------|
 | < 500 proxies | 1–2 | 1 core | 1 GB |
 | 500–1500 proxies | 2–3 | 2 cores | 2 GB |
 | 1500–5000 proxies | 3–5 | 4 cores | 4 GB |
 | 5000+ proxies | 5+ | 4+ cores | 8+ GB |
+
+Base the actual scaling decision on the signals that measure the outcome: `pilot_proxy_convergence_time` and `pilot_proxy_queue_time`. If those stay healthy, you are sized correctly, whatever the proxy count.
 
 **Tips for reducing istiod load:**
 - Use `Sidecar` resources to scope which services each proxy sees — this is the single biggest lever
@@ -457,9 +522,12 @@ istiod's built-in CA (formerly Citadel) manages mTLS certificates for every side
 |--------|------|-------------|
 | `citadel_server_csr_count` | Counter | Total CSR requests received |
 | `citadel_server_success_cert_issuance_count` | Counter | Successful certificate issuances |
-| `citadel_server_csr_parsing_err_count` | Counter | CSR parsing failures |
+| `citadel_server_csr_parsing_err_count` | Counter | Malformed CSRs |
+| `citadel_server_id_extraction_err_count` | Counter | CSRs where the caller's identity could not be extracted |
+| `citadel_server_csr_sign_err_count` | Counter | CSRs that failed at signing |
 | `citadel_server_authentication_failure_count` | Counter | Authentication failures during CSR |
 | `citadel_server_root_cert_expiry_timestamp` | Gauge | Root CA expiry (Unix timestamp) |
+| `citadel_server_cert_chain_expiry_timestamp` | Gauge | Expiry of istiod's CA signing cert chain (Unix timestamp); with plugged-in `cacerts`, this is the intermediate |
 
 **PromQL queries:**
 
@@ -472,8 +540,13 @@ sum(rate(citadel_server_csr_count[5m]))
 # Time until root CA expires (days)
 (citadel_server_root_cert_expiry_timestamp - time()) / 86400
 
+# Time until the CA signing chain (intermediate, with cacerts) expires (days)
+(citadel_server_cert_chain_expiry_timestamp - time()) / 86400
+
 # CSR failures
-sum(rate(citadel_server_csr_parsing_err_count[5m]))
+sum(rate(citadel_server_csr_sign_err_count[5m]))
++ sum(rate(citadel_server_id_extraction_err_count[5m]))
++ sum(rate(citadel_server_csr_parsing_err_count[5m]))
 + sum(rate(citadel_server_authentication_failure_count[5m]))
 ```
 
@@ -488,12 +561,25 @@ sum(rate(citadel_server_csr_parsing_err_count[5m]))
   labels:
     severity: critical
   annotations:
-    summary: "Istio root CA expires in {{ $value | humanizeDuration }} — rotate immediately"
+    summary: "Istio root CA expires in {{ $value | humanize }} days — rotate immediately"
+
+# Alert: CA signing chain (intermediate) expires within 30 days.
+# With plugged-in cacerts, the intermediate usually expires long before the root.
+- alert: CACertChainExpiringSoon
+  expr: |
+    (citadel_server_cert_chain_expiry_timestamp - time()) / 86400 < 30
+  for: 1h
+  labels:
+    severity: critical
+  annotations:
+    summary: "istiod CA signing cert expires in {{ $value | humanize }} days — rotate cacerts"
 
 # Alert: Certificate issuance failures
 - alert: CertIssuanceFailures
   expr: |
-    sum(rate(citadel_server_csr_parsing_err_count[5m]))
+    sum(rate(citadel_server_csr_sign_err_count[5m]))
+    + sum(rate(citadel_server_id_extraction_err_count[5m]))
+    + sum(rate(citadel_server_csr_parsing_err_count[5m]))
     + sum(rate(citadel_server_authentication_failure_count[5m]))
     > 0
   for: 5m
@@ -503,7 +589,7 @@ sum(rate(citadel_server_csr_parsing_err_count[5m]))
     summary: "Certificate issuance failures — pods may lose mTLS connectivity"
 ```
 
-Root CA expiry is a **ticking time bomb** in every Istio installation. The default self-signed root CA is valid for 10 years, but if you're using an external CA with shorter validity, this alert is essential.
+Root CA expiry is a **ticking time bomb** in every Istio installation. The default self-signed root CA is valid for 10 years. With plugged-in `cacerts` (an intermediate signed by your own root), the most likely outage is the *intermediate* expiring, which the root-only alert misses; that's what `CACertChainExpiringSoon` covers.
 
 ---
 
@@ -511,16 +597,18 @@ Root CA expiry is a **ticking time bomb** in every Istio installation. The defau
 
 | Panel | Query | Purpose |
 |-------|-------|---------|
-| Connected Proxies | `pilot_xds` | How many sidecars istiod is managing |
-| Push Rate | `sum(rate(pilot_xds_pushes[5m])) by (type)` | Config churn indicator |
+| Connected xDS Clients | `sum(pilot_xds)` | How many proxies (all types) istiod is managing |
+| Push Rate | `sum(rate(pilot_xds_pushes{type!~".*_senderr"}[5m])) by (type)` | Config churn indicator |
+| Push Send Errors | `sum(rate(pilot_xds_pushes{type=~".*_senderr"}[5m])) by (type)` | Failed sends |
 | P99 Push Time | `histogram_quantile(0.99, sum(rate(pilot_xds_push_time_bucket[5m])) by (le))` | Config delivery speed |
 | P99 Convergence Time | `histogram_quantile(0.99, sum(rate(pilot_proxy_convergence_time_bucket[5m])) by (le))` | End-to-end config propagation |
-| xDS Rejections | `sum(rate(pilot_total_xds_rejects[5m]))` | Config that proxies refused |
+| xDS Rejections | `sum(rate(pilot_total_xds_rejects[5m])) by (type)` | Config that proxies refused |
 | Listener Conflicts | `pilot_conflict_inbound_listener` | Misconfiguration indicator |
-| istiod CPU | `rate(process_cpu_seconds_total{app="istiod"}[5m])` | Resource saturation |
-| istiod Memory | `go_memstats_alloc_bytes{app="istiod"} / 1024^2` | Resource saturation |
+| istiod CPU | `sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="istio-system", container="discovery"}[5m]))` | Resource saturation (compare to request) |
+| istiod Memory | `sum by (pod) (container_memory_working_set_bytes{namespace="istio-system", container="discovery"})` | Resource saturation (compare to limit) |
 | Cert Issuance Rate | `sum(rate(citadel_server_success_cert_issuance_count[5m]))` | CA health |
-| Root CA Expiry | `(citadel_server_root_cert_expiry_timestamp - time()) / 86400` | Days until CA expires |
+| Root CA Expiry | `(citadel_server_root_cert_expiry_timestamp - time()) / 86400` | Days until root CA expires |
+| CA Chain Expiry | `(citadel_server_cert_chain_expiry_timestamp - time()) / 86400` | Days until the signing (intermediate) cert expires |
 | Goroutines | `go_goroutines{app="istiod"}` | Connection pressure |
 
 ---
@@ -535,7 +623,7 @@ graph TD
         A1["xDS rejections > 0"]
         A2["istiod internal errors"]
         A3["Certificate signing failures"]
-        A4["Root CA expiring < 30 days"]
+        A4["Root or intermediate CA expiring < 30 days"]
         A5["Connected proxies dropped > 20%"]
         A6["5xx error rate > 5%"]
         A7["TLS handshake failures"]
@@ -546,16 +634,16 @@ graph TD
         B2["5xx error rate > 1%"]
         B3["gRPC error rate > 5%"]
         B4["xDS push time > 10s"]
-        B5["Config convergence > 30s"]
+        B5["Config convergence > 20s"]
         B6["Circuit breaker tripping"]
     end
 
     subgraph P3["Warning — Investigate (P3)"]
-        C1["istiod CPU > 80%"]
-        C2["istiod memory > 2GB"]
+        C1["istiod CPU > 80% of request"]
+        C2["istiod memory > 85% of limit"]
         C3["Envoy memory > 200MB"]
         C4["Traffic drop > 50% vs last week"]
-        C5["> 1000 proxies per istiod"]
+        C5["> 1000 xDS clients per istiod"]
         C6["Excessive xDS push rate"]
         C7["Listener port conflicts"]
     end
@@ -579,11 +667,11 @@ If istiod takes 30 seconds to push config, your blue-green deployments, canary r
 
 ### 3. Not Tracking Certificate Expiry
 
-The root CA expiry is a ticking time bomb. When it expires, **all mTLS in the mesh breaks simultaneously**. A single alert on `citadel_server_root_cert_expiry_timestamp` prevents this.
+The root CA expiry is a ticking time bomb. When it expires, **all mTLS in the mesh breaks simultaneously**. Alert on `citadel_server_root_cert_expiry_timestamp`, and on `citadel_server_cert_chain_expiry_timestamp` if you plug in an intermediate.
 
 ### 4. Scaling istiod Reactively
 
-By the time istiod shows high CPU or memory, push latency is already degraded. Use `pilot_xds` (connected proxy count) as a **leading indicator** — scale istiod before it gets overloaded.
+By the time istiod shows high CPU or memory, push latency is already degraded. Watch `pilot_proxy_queue_time` and `pilot_proxy_convergence_time` trends, together with `sum(pilot_xds)` (connected clients of every type) and churn, as **leading indicators**, and scale istiod before it gets overloaded.
 
 ### 5. Config Bloat
 
@@ -606,7 +694,7 @@ The control plane is the foundation that everything else depends on. If istiod i
 The key metrics to start with:
 1. **`pilot_xds_push_time`** — are config changes reaching proxies quickly?
 2. **`pilot_total_xds_rejects`** — are proxies actually accepting the config?
-3. **`pilot_xds`** — how many proxies are connected?
+3. **`sum(pilot_xds)`** — how many xDS clients are connected?
 4. **`citadel_server_root_cert_expiry_timestamp`** — when does the CA expire?
 
 Get these four into a dashboard and set up alerts. Everything else is refinement.

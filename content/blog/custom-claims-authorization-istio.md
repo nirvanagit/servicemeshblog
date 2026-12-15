@@ -5,7 +5,7 @@ draft: false
 tags: ["istio", "jwt", "authorization", "security", "authorizationpolicy"]
 categories: ["security"]
 author: "Service Mesh Blog"
-description: "How to extract custom claims from JWT tokens and use them for fine-grained authorization in Istio Gateway. Complete examples with audience claims, tenant IDs, roles, and permissions."
+description: "How to extract custom claims from JWT tokens and use them for fine-grained authorization in Istio Gateway. Complete examples with audience claims, tenant IDs, roles, and permissions — and the pitfalls that turn claim-based policies into open doors."
 ShowToc: true
 TocOpen: false
 ---
@@ -19,7 +19,11 @@ Role-based access control (RBAC) works fine when your authorization model is sim
 - Fine-grained permissions (read, write, delete) change per user
 - Custom business logic (users in department X can only access resources created on Mondays)
 
-Istio's `AuthorizationPolicy` can handle role-based rules, but it requires hardcoding roles into policies. **Custom JWT claims** let your authorization decisions follow the token — no policy changes needed when permissions change.
+Istio's `AuthorizationPolicy` can handle role-based rules, but it requires hardcoding roles into policies. **Custom JWT claims** let your authorization decisions follow the token — no policy changes needed when a user's permissions change.
+
+The flip side: because the permissions travel *with the token*, a permission you revoke at the identity provider stays valid in every already-issued token until it expires. Keep access-token lifetimes short (minutes, not days), and for revocation-sensitive actions (payments, admin operations) add an online check — token introspection via [ext_authz](/blog/istio-ext-authz-guide/) or in the backend.
+
+> **Version note:** All YAML uses `security.istio.io/v1` (stable since Istio 1.22). Examples attach policies to a classic `istio: ingressgateway` deployment with `selector`. If your ingress is a **Gateway API** `Gateway`, attach the same policies with `targetRefs` instead (see [Gateway API ingress](#gateway-api-ingress) below).
 
 ---
 
@@ -31,44 +35,45 @@ When a client makes a request with a JWT token:
 sequenceDiagram
     participant Client
     participant Gateway as Istio Gateway<br/>(Envoy)
-    participant Auth as RequestAuthentication
-    participant AuthZ as AuthorizationPolicy
+    participant Auth as RequestAuthentication<br/>(jwt_authn filter)
+    participant AuthZ as AuthorizationPolicy<br/>(RBAC filter)
     participant Upstream as Backend<br/>Service
 
     Client->>Gateway: GET /api/data<br/>Authorization: Bearer eyJhbG...
 
-    Gateway->>Auth: Extract claims<br/>from JWT
+    Gateway->>Auth: Validate token (if present)
 
-    Auth->>Auth: Validate signature<br/>Check expiry
-
-    alt JWT Valid
-        Auth->>Gateway: Inject claims as headers<br/>x-jwt-claim-sub: user123<br/>x-jwt-claim-tenant: acme<br/>x-jwt-claim-roles: editor,viewer
-
-        Gateway->>AuthZ: Check AuthorizationPolicy<br/>using claim values
-
-        alt Authorization Check Passes
-            AuthZ->>Upstream: Forward request<br/>+ claims headers
-            Upstream->>Client: 200 OK
-        else Authorization Check Fails
-            AuthZ->>Client: 403 Forbidden
-        end
-    else JWT Invalid
+    alt Token present but invalid (bad signature, expired, wrong iss/aud)
         Auth->>Client: 401 Unauthorized
+    else Token valid
+        Auth->>AuthZ: request.auth.principal + request.auth.claims[...]<br/>(optional: outputPayloadToHeader / outputClaimToHeaders)
+    else No token (presence: OPTIONAL, the default)
+        Auth->>AuthZ: request continues with NO authenticated identity
+    end
+
+    alt A rule matches (e.g. requestPrincipals + claim conditions)
+        AuthZ->>Upstream: Forward request
+        Upstream->>Client: 200 OK
+    else No ALLOW rule matches
+        AuthZ->>Client: 403 Forbidden (RBAC: access denied)
     end
 ```
 
-The key insight: **JWT claims become request attributes** that AuthorizationPolicy can make decisions on. You don't need to hardcode permissions — they come from the token.
+Two things to take away from this diagram:
+
+1. **JWT claims become request attributes** (`request.auth.claims[...]`) that AuthorizationPolicy can match on. They are *not* turned into headers unless you ask for it.
+2. **RequestAuthentication alone never rejects a request that has no token.** With the default `presence: OPTIONAL`, a tokenless request "will be accepted but will not have any authenticated identity". Rejection of tokenless requests comes from an AuthorizationPolicy that requires `requestPrincipals` (403), or from `presence: REQUIRED` on the JWT rule (401). If you rely on RequestAuthentication alone, you are fail-open.
 
 ---
 
 ## Part 1: JWT Validation with RequestAuthentication
 
-Before you can use claims for authorization, you need to extract and validate them from the JWT. This is the job of `RequestAuthentication`.
+Before you can use claims for authorization, the token must be validated. This is the job of `RequestAuthentication`.
 
 ### Setup: Configure the OIDC Provider
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
   name: jwt-auth
@@ -80,14 +85,16 @@ spec:
   jwtRules:
   - issuer: "https://accounts.example.com"
     jwksUri: "https://accounts.example.com/.well-known/jwks.json"
-    audiences: "api.example.com"
-    # Extract these specific claims and expose them as headers
+    audiences: ["api.example.com"]
+    # Optional: forward the verified payload (base64url) to the backend
     outputPayloadToHeader: "x-jwt-payload"
+    # Optional: copy individual claims into headers
+    outputClaimToHeaders:
+    - header: "x-jwt-tenant"
+      claim: "tenant_id"
+    - header: "x-jwt-sub"
+      claim: "sub"
     forwardOriginalToken: true
-    # Rules for different authentication flows
-    rules:
-    - methods: ["*"]
-      principal: "*"
 ```
 
 **What each field does:**
@@ -96,23 +103,51 @@ spec:
 |-------|---------|
 | `issuer` | The JWT issuer URL (must match the `iss` claim in tokens) |
 | `jwksUri` | JWKS endpoint to fetch public keys for signature verification |
-| `audiences` | Expected audience claim (`aud`). Tokens must contain this or they're rejected |
-| `outputPayloadToHeader` | Istio will decode and base64-encode the JWT payload to this header |
-| `forwardOriginalToken` | Keep the original `Authorization` header (useful for upstream services) |
+| `audiences` | A **list** of accepted audiences. A token is accepted if its `aud` contains any of them |
+| `outputPayloadToHeader` | After verification, send the payload (base64url-encoded) upstream in this header |
+| `outputClaimToHeaders` | After verification, copy individual claims (string, int or bool) into upstream headers. Marked experimental in the reference |
+| `forwardOriginalToken` | Keep the original `Authorization` header on the upstream request (default `false`) |
+
+Other `JWTRule` fields you may need: `fromHeaders` / `fromParams` / `fromCookies` (where to look for the token), `timeout` (JWKS fetch timeout), `spaceDelimitedClaims` (split claims such as `scope` on spaces so each value can be matched), and — in recent releases — `presence` (`OPTIONAL` or `REQUIRED`). There is **no** `rules` field; per-path requirements belong in AuthorizationPolicy. Check the [RequestAuthentication reference](https://istio.io/latest/docs/reference/config/security/request_authentication/) for your Istio version.
+
+### A warning about claim headers
+
+Neither `x-jwt-payload` nor per-claim headers are added by default — you only get them if you configure `outputPayloadToHeader` / `outputClaimToHeaders`. And once backends start trusting those headers, you have a new attack surface. On any route where a JWT is **not** verified (public endpoints like `/signup` or `/login`, or any path your AuthorizationPolicy lets through without `requestPrincipals`), a client can simply send its own `x-jwt-payload` or `x-jwt-tenant` header.
+
+Mitigations, from strongest to weakest:
+
+- Have backends verify the forwarded token themselves (`forwardOriginalToken: true`) rather than trusting derived headers.
+- Require a valid JWT on **every** route to a backend that trusts these headers.
+- Strip the headers on routes that don't verify a JWT, e.g. in the VirtualService for public paths:
+
+```yaml
+  http:
+  - match:
+    - uri:
+        prefix: "/signup"
+    headers:
+      request:
+        remove: ["x-jwt-payload", "x-jwt-tenant", "x-jwt-sub"]
+    route:
+    - destination:
+        host: signup.default.svc.cluster.local
+```
 
 ### Testing JWT Validation
 
 Generate a test JWT with custom claims:
 
 ```bash
-# Create a test token (in practice, your OIDC provider does this)
+# Get a test token (in practice, your OIDC provider issues it)
 TOKEN=$(curl -s -X POST https://accounts.example.com/token \
   -d 'client_id=test&client_secret=secret&grant_type=client_credentials&audience=api.example.com' \
   | jq -r '.access_token')
 
-# Decode the token to see the claims
-echo $TOKEN | jq -R 'split(".") | .[1] | @base64d | fromjson'
-# Output:
+# JWT segments are base64url without padding; convert to standard base64 before decoding
+b64url_decode() { local s; s=$(tr '_-' '/+'); while [ $(( ${#s} % 4 )) -ne 0 ]; do s="$s="; done; printf '%s' "$s" | base64 -d; }
+
+# Decode the payload to see the claims
+echo -n "$TOKEN" | cut -d. -f2 | b64url_decode | jq .
 # {
 #   "iss": "https://accounts.example.com",
 #   "sub": "user123",
@@ -130,20 +165,31 @@ curl -i -H "Authorization: Bearer $TOKEN" \
   https://api.example.com/api/data
 ```
 
-If the JWT is valid, Istio injects the claims into the request as headers (via `outputPayloadToHeader` and as individual claim headers).
-
 ---
 
 ## Part 2: Authorization with Custom Claims
 
-Once claims are extracted, `AuthorizationPolicy` can use them to make authorization decisions.
+Once the token is validated, `AuthorizationPolicy` can match its claims via `request.auth.claims[<name>]`.
 
-### Matching JWT Claims Directly
+### Use `requestPrincipals`, not `principals`
 
-Istio supports matching JWT claims directly in AuthorizationPolicy. Once `RequestAuthentication` validates the token, the claims become available for authorization decisions via `request.auth.claims[claim_name]`:
+This is the most common mistake in claim-based policies. The two source fields sound similar but come from completely different places:
+
+| Field | Comes from | Requires |
+|-------|-----------|----------|
+| `principals` | The **peer certificate** (`cluster.local/ns/<ns>/sa/<sa>`) | mTLS from a mesh workload |
+| `requestPrincipals` | The **JWT** (`<iss>/<sub>`) | RequestAuthentication |
+
+External clients hitting the ingress gateway don't present a mesh certificate, so a rule with `principals: ["*"]` **never matches** at the gateway. Every JWT rule in this post therefore uses `requestPrincipals`. Pin it to your issuer (`"https://accounts.example.com/*"`) rather than `"*"` if you have more than one issuer configured.
+
+### Rules are OR'd — keep their scopes disjoint
+
+Within an ALLOW policy, a request is allowed if **any** rule matches. Inside a single rule, `from`, `to` and `when` are AND'd. So a broad rule silently overrides every narrower rule it overlaps with. A viewer rule like `GET paths: ["/*"]` also lets viewers `GET /admin/users`, no matter how strict your admin rule is.
+
+Design rules so their path scopes don't overlap, using `notPaths` to carve out the sensitive areas:
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: claim-based-authz
@@ -154,10 +200,10 @@ spec:
       istio: ingressgateway
   action: ALLOW
   rules:
-  # Allow users with "admin" role to access /admin paths
+  # Admins: /admin/*
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://accounts.example.com/*"]
     to:
     - operation:
         paths: ["/admin/*"]
@@ -165,37 +211,49 @@ spec:
     - key: request.auth.claims[roles]
       values: ["admin"]
 
-  # Allow users to access their tenant's data
+  # Viewers: read-only, everywhere EXCEPT /admin and tenant data
   - from:
     - source:
-        principals: ["*"]
-    to:
-    - operation:
-        paths: ["/api/tenants/*"]
-    when:
-    - key: request.auth.claims[tenant_id]
-      values: ["acme", "globex", "initech"]  # Whitelisted tenants
-
-  # Allow read-only access with "viewer" role
-  - from:
-    - source:
-        principals: ["*"]
+        requestPrincipals: ["https://accounts.example.com/*"]
     to:
     - operation:
         methods: ["GET", "HEAD"]
         paths: ["/*"]
+        notPaths: ["/admin/*", "/api/tenants/*"]
     when:
     - key: request.auth.claims[roles]
       values: ["viewer"]
 ```
 
-**Important:** `request.auth.claims[claim_name]` works only if the JWT was validated via `RequestAuthentication`. The claim values in the JWT must match the `values` list in the policy.
+If a constraint must hold across *all* rules (for example "nobody without `mfa=true` may touch `/admin`"), express it as a separate `DENY` policy. DENY is evaluated before ALLOW, so it can't be bypassed by an overlapping ALLOW rule:
+
+```yaml
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: admin-requires-mfa
+  namespace: istio-system
+spec:
+  selector:
+    matchLabels:
+      istio: ingressgateway
+  action: DENY
+  rules:
+  - to:
+    - operation:
+        paths: ["/admin/*"]
+    when:
+    - key: request.auth.claims[mfa]
+      notValues: ["true"]
+```
+
+(A request with no `mfa` claim at all also matches `notValues`, so it is denied too. Test that this holds in your version before relying on it.)
 
 ---
 
 ## Example: Multi-Tenant SaaS Gateway
 
-Here's a real-world example for a SaaS platform:
+Here's a worked example for a SaaS platform.
 
 ### JWT Token Example
 
@@ -217,7 +275,7 @@ Here's a real-world example for a SaaS platform:
 ### RequestAuthentication
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: RequestAuthentication
 metadata:
   name: saas-jwt
@@ -229,15 +287,25 @@ spec:
   jwtRules:
   - issuer: "https://auth.example.com"
     jwksUri: "https://auth.example.com/.well-known/jwks.json"
-    audiences: "api.example.com"
-    outputPayloadToHeader: "x-jwt-payload"
+    audiences: ["api.example.com"]
     forwardOriginalToken: true
 ```
+
+### Tenant isolation: tie the claim to the path
+
+The tempting rule — "path is under `/api/tenants/`, and `tenant_id` is one of acme/globex/initech" — is a **cross-tenant hole**. It checks that the caller belongs to *some* allowed tenant. It never checks that the caller's tenant matches the tenant **in the URL**, so a token with `tenant_id: acme` can read `/api/tenants/globex/invoices`.
+
+AuthorizationPolicy **cannot compare a claim value to a path segment**. You have two correct options:
+
+1. **One rule per tenant** that pairs the path with the claim (shown below). This is fine for a modest, slowly-changing tenant list; generate the policy from your tenant registry.
+2. **Enforce the tenant/path match in code**: in the backend, or in an [ext_authz](/blog/istio-ext-authz-guide/) server that compares `tenant_id` with the path segment. This is the right choice for hundreds or thousands of tenants.
+
+Paths use `{*}` (exactly one segment) and `{**}` (zero or more segments, must be last) templates. A `*` in the middle of a path such as `/api/tenants/*/` is **not** a wildcard: plain `*` only works as a prefix, suffix or presence match.
 
 ### AuthorizationPolicy
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+apiVersion: security.istio.io/v1
 kind: AuthorizationPolicy
 metadata:
   name: saas-authz
@@ -248,30 +316,37 @@ spec:
       istio: ingressgateway
   action: ALLOW
   rules:
-  # Public endpoints (no auth required)
+  # Public endpoints (no auth required).
+  # Backends behind these routes must NOT trust x-jwt-* headers (see above).
   - to:
     - operation:
-        paths:
-        - "/health"
-        - "/readyz"
-        - "/signup"
-        - "/login"
+        paths: ["/health", "/readyz", "/signup", "/login"]
 
-  # Tenant-specific endpoints: must have matching tenant_id
+  # Tenant data: the tenant in the path must equal the tenant in the token.
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://auth.example.com/*"]
     to:
     - operation:
-        paths: ["/api/tenants/*/"]
+        paths: ["/api/tenants/acme/{**}"]
     when:
     - key: request.auth.claims[tenant_id]
-      values: ["acme", "globex", "initech"]  # Whitelisted tenants
+      values: ["acme"]
+  - from:
+    - source:
+        requestPrincipals: ["https://auth.example.com/*"]
+    to:
+    - operation:
+        paths: ["/api/tenants/globex/{**}"]
+    when:
+    - key: request.auth.claims[tenant_id]
+      values: ["globex"]
+  # ... one rule per tenant, generated from your tenant registry
 
   # Admin panel: only for users with "admin" role
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://auth.example.com/*"]
     to:
     - operation:
         paths: ["/admin/*"]
@@ -282,7 +357,7 @@ spec:
   # Engineering department only: /internal endpoints
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://auth.example.com/*"]
     to:
     - operation:
         paths: ["/internal/*"]
@@ -290,30 +365,50 @@ spec:
     - key: request.auth.claims[department]
       values: ["engineering"]
 
-  # Write operations require "editor" or "admin" role
+  # Write operations on the shared API require "editor" or "admin".
+  # Tenant data is excluded so the per-tenant rules above stay authoritative.
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://auth.example.com/*"]
     to:
     - operation:
         methods: ["POST", "PUT", "PATCH", "DELETE"]
         paths: ["/api/*"]
+        notPaths: ["/api/tenants/*"]
     when:
     - key: request.auth.claims[roles]
       values: ["editor", "admin"]
 
-  # Read-only access with "viewer" role (anyone with this role can read)
+  # Read-only access on the shared API
   - from:
     - source:
-        principals: ["*"]
+        requestPrincipals: ["https://auth.example.com/*"]
     to:
     - operation:
         methods: ["GET", "HEAD"]
         paths: ["/api/*"]
+        notPaths: ["/api/tenants/*"]
     when:
     - key: request.auth.claims[roles]
       values: ["viewer", "editor", "admin"]
 ```
+
+Note that the per-tenant rules grant *all methods* on that tenant's data to *any* user of the tenant. If roles matter inside a tenant too, add the role condition to each tenant rule (conditions in one rule are AND'd), or move the logic to the backend.
+
+### Test matrix (including the negative cases)
+
+Policies like this fail silently, so test the requests that should be **denied**, not just the happy path:
+
+| Request | Token | Expected |
+|---------|-------|----------|
+| `GET /api/tenants/acme/invoices` | `tenant_id: acme` | 200 |
+| `GET /api/tenants/globex/invoices` | `tenant_id: acme` | **403** (cross-tenant) |
+| `GET /api/tenants/acme/invoices` | none | **403** (no request principal) |
+| `GET /admin/users` | `roles: [viewer]` | **403** |
+| `POST /api/orders` | `roles: [viewer]` | **403** |
+| `POST /api/orders` | `roles: [editor]` | 200 |
+| `GET /api/orders` | expired / bad signature | **401** (RequestAuthentication) |
+| `GET /signup` with `x-jwt-tenant: globex` | none | 200, but the header must be stripped before the backend |
 
 ---
 
@@ -321,56 +416,53 @@ spec:
 
 ### 1. Verify JWT Validation
 
-Check if the RequestAuthentication is validating tokens:
+Turn up the JWT and RBAC loggers on the gateway (and turn them back down afterwards):
 
 ```bash
-# Watch Envoy logs on the gateway
-kubectl logs deploy/istio-ingressgateway -n istio-system -f | grep -i jwt
+istioctl proxy-config log deploy/istio-ingressgateway -n istio-system \
+  --level jwt:debug,rbac:debug
 
-# Expected: "JWT verification succeeded" or "JWT validation failed"
+kubectl logs deploy/istio-ingressgateway -n istio-system -f | grep -iE 'jwt|rbac'
 ```
 
-### 2. Extract and Inspect the Payload Header
+At debug level, the RBAC filter logs `enforced allowed, matched policy ...` or `enforced denied, matched policy ...`, which tells you which policy decided.
 
-The `x-jwt-payload` header contains the base64-encoded JWT payload:
+### 2. See What the Backend Receives
+
+`x-jwt-payload` and `outputClaimToHeaders` headers are added to the **upstream request**. They are never returned to the client, so you can't see them with `curl` against the gateway. Route a test path to an echo backend that reflects request headers (for example Istio's `httpbin` sample, `/headers`) and look there:
 
 ```bash
-# Make a request and extract the payload header
-PAYLOAD=$(curl -s -H "Authorization: Bearer $TOKEN" \
-  https://api.example.com/api/data \
-  -w "\n%{http_code}\n" | grep "^x-jwt-payload" | cut -d' ' -f2)
-
-# Decode it
-echo $PAYLOAD | base64 -d | jq .
+# httpbin returns each header as a list of values
+curl -s -H "Authorization: Bearer $TOKEN" https://api.example.com/headers \
+  | jq -r '.headers["X-Jwt-Payload"] | if type == "array" then .[0] else . end' \
+  | b64url_decode | jq .    # base64url: use the helper above, plain `base64 -d` can fail
 ```
 
-### 3. Check AuthorizationPolicy Logs
+### 3. Log Denials in the Access Log
 
-```bash
-# Set debug logging on the gateway
-istioctl proxy-config log deploy/istio-ingressgateway \
-  -n istio-system --level rbac:debug
+The access log is the reliable record of authorization decisions. With access logging enabled (for example via the Telemetry API), `%RESPONSE_CODE_DETAILS%` tells you *why* a request was rejected:
 
-# Watch logs for policy decisions
-kubectl logs deploy/istio-ingressgateway -n istio-system -f | grep -i authz
-```
+- `rbac_access_denied_matched_policy[...]` — an AuthorizationPolicy denied it, with the policy name
+- a `jwt_authn_access_denied{...}` detail — RequestAuthentication rejected the token (the 401 case)
+
+Prefer this to raising the Envoy log level in production. Also, don't change the gateway with `kubectl set env` if it was installed by Helm or istioctl: the next upgrade reverts it. Put such settings in your install values.
 
 ### 4. Use `istioctl analyze` to Check Config
 
 ```bash
-# Validate your AuthorizationPolicy syntax
-istioctl analyze
-
-# Output will flag any misconfigurations
-# e.g., "AUTHZ_POLICY_NOT_ENFORCED: AuthorizationPolicy not found for workload"
+istioctl analyze -n istio-system
 ```
+
+The analyzer catches structural problems such as references to missing resources. It does **not** tell you whether a rule is logically too broad or too narrow — only the test matrix above does that. (The CRD schema will also reject invalid fields like a string `audiences` or a `rules:` block on apply.)
 
 ### 5. Test with curl
 
 ```bash
-# Without token
+# Without token — RequestAuthentication lets it through without identity,
+# then no rule with requestPrincipals matches:
 curl -i https://api.example.com/api/data
-# Expected: 401 Unauthorized (RequestAuthentication required)
+# Expected: 403 Forbidden (RBAC: access denied)
+# (401 instead if you set presence: REQUIRED on the JWT rule)
 
 # With invalid token
 curl -i -H "Authorization: Bearer invalid" \
@@ -390,6 +482,8 @@ curl -i -H "Authorization: Bearer $TOKEN" \
 # Expected: 200 OK (allowed)
 ```
 
+(`create_jwt_with_claims` stands for whatever your test IdP or token-minting script provides.)
+
 ---
 
 ## Advanced: Claim Arrays and String Matching
@@ -404,33 +498,42 @@ JWT claims can be arrays (like `roles: ["editor", "viewer"]`). AuthorizationPoli
 when:
 - key: request.auth.claims[roles]
   values: ["admin"]
-# Result: DENY (no match)
+# Result: no match
 
 # Policy with:
 when:
 - key: request.auth.claims[roles]
   values: ["editor"]  # "editor" is in the token's roles array
-# Result: ALLOW
+# Result: match
 ```
 
-For string claims (like `tenant_id: "acme"`), the match is exact:
+For string claims (like `tenant_id: "acme"`), the match is exact (or prefix/suffix if you use `*`):
 
 ```yaml
 # Token has:
 # "tenant_id": "acme"
 
-# Policy with:
 when:
 - key: request.auth.claims[tenant_id]
   values: ["acme", "globex"]
-# Result: ALLOW (acme is in the list)
+# Result: match
 
-# Policy with:
 when:
 - key: request.auth.claims[tenant_id]
   values: ["other"]
-# Result: DENY
+# Result: no match
 ```
+
+Nested claims are supported by chaining brackets:
+
+```yaml
+# Token has: {"user": {"department": "engineering"}}
+when:
+- key: request.auth.claims[user][department]
+  values: ["engineering"]
+```
+
+For space-delimited claims such as OAuth `scope: "read write"`, list the claim in `spaceDelimitedClaims` on the JWT rule so each scope can be matched individually.
 
 ---
 
@@ -444,109 +547,101 @@ Ensure tokens are intended for your service:
 jwtRules:
 - issuer: "https://auth.example.com"
   jwksUri: "..."
-  audiences: "api.example.com"  # ← Critical
+  audiences: ["api.example.com"]   # ← Critical, and it's a list
 ```
 
-A token issued for service A shouldn't work on service B.
+A token issued for service A shouldn't work on service B. RequestAuthentication enforces `audiences` itself, so you don't need to repeat an `aud` condition in AuthorizationPolicy.
 
-### 2. Extract Tenant ID from Token, Not URL
+### 2. Bind the Tenant in the Token to the Tenant in the URL
 
-Don't trust tenant IDs from the request path:
+Trusting either one alone is wrong:
 
 ```yaml
-# ❌ WRONG: Trust the URL path
+# ❌ WRONG: only checks the URL — anyone can type any tenant
 when:
 - key: request.path
   values: ["/api/tenants/acme/"]
 
-# ✅ CORRECT: Verify against the token claim
+# ❌ ALSO WRONG: only checks the token — an acme user can still read /api/tenants/globex/...
 when:
 - key: request.auth.claims[tenant_id]
-  values: ["acme"]
+  values: ["acme", "globex"]
+
+# ✅ CORRECT: path scope AND matching claim in the same rule (one rule per tenant)
+- from:
+  - source:
+      requestPrincipals: ["https://auth.example.com/*"]
+  to:
+  - operation:
+      paths: ["/api/tenants/acme/{**}"]
+  when:
+  - key: request.auth.claims[tenant_id]
+    values: ["acme"]
 ```
 
-The token is signed by your auth provider and can't be forged. The URL can be manipulated.
+The token is signed by your auth provider and can't be forged. The URL is chosen by the client, so it must be *checked against* the token, not trusted on its own. If you have too many tenants for per-tenant rules, do this comparison in the backend or in ext_authz.
 
 ### 3. Use Deny-by-Default Rules
 
-Start with explicit ALLOW rules for known paths, then deny everything else:
+Once any ALLOW policy applies to a workload, requests that match no ALLOW rule are denied. Make sure:
 
-```yaml
-spec:
-  action: ALLOW  # Only these rules pass
-  rules:
-  - ... explicit allow rules ...
+- every rule requires `requestPrincipals` unless it is deliberately public;
+- rule scopes don't overlap in ways that widen access (see "Rules are OR'd");
+- cross-cutting constraints are DENY policies.
 
-# Any request not matching above rules is denied
-```
+### 4. Plan for Signing-Key Rotation
 
-### 4. Rotate JWKS Regularly
+Key rotation is your identity provider's job, but how fast the gateway picks up new keys is Istio's. By default **istiod** fetches the `jwksUri` and pushes the keys to proxies. It refetches every `PILOT_JWT_PUB_KEY_REFRESH_INTERVAL` (default 20m). `PILOT_JWT_ENABLE_REMOTE_JWKS` only chooses *who* fetches (istiod, Envoy, or hybrid). The JWT rule's `timeout` only bounds a single fetch. Neither sets a cache duration.
 
-```yaml
-jwtRules:
-- issuer: "https://auth.example.com"
-  jwksUri: "https://auth.example.com/.well-known/jwks.json"
-  # Istio caches the JWKS for 5 minutes by default
-  # Set cache duration via env var:
-  # PILOT_JWT_ENABLE_REMOTE_JWKS: "true"
-  # PILOT_JWT_REMOTE_JWKS_TIMEOUT: 10s
-```
+The operational rule that follows: **publish a new key (new `kid`) in the JWKS well before the IdP starts signing with it** — at least one refresh interval, plus margin. Keep the old key published until every token signed with it has expired. Sign with a key the gateway hasn't fetched yet and you'll see a burst of 401s.
 
 ### 5. Log Authorization Decisions
 
-Add audit logging to track denials:
+Enable access logging for the gateway and include `%RESPONSE_CODE_DETAILS%` (see Debugging §3), and alert on spikes in 401/403 broken down by that detail. `ENVOY_LOG_DEFAULT` controls Envoy's *debug log* verbosity. It is not an audit log, so don't use it as one.
 
-```bash
-# Enable RBAC audit logging
-kubectl set env deployment/istio-ingressgateway \
-  -n istio-system \
-  ENVOY_LOG_DEFAULT=info
+### 6. Keep Tokens Short-Lived
+
+See the revocation caveat at the top: the policy can only see what's in the token. Short `exp` plus refresh tokens, or online introspection for sensitive paths, closes the gap.
+
+---
+
+## Gateway API Ingress
+
+If your ingress is a Kubernetes Gateway API `Gateway` (deployed by Istio), attach RequestAuthentication and AuthorizationPolicy to it with `targetRefs` instead of `selector`. A policy may set one or the other, not both:
+
+```yaml
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: saas-authz
+  namespace: ingress          # namespace of the Gateway resource
+spec:
+  targetRefs:
+  - kind: Gateway
+    group: gateway.networking.k8s.io
+    name: public-gateway
+  action: ALLOW
+  rules:
+  # ... same rules as above
 ```
 
 ---
 
 ## Limitations
 
-### 1. Only Top-Level Claims
+### 1. Only String and List-of-String Claims
 
-AuthorizationPolicy can only match top-level claims. If your JWT has nested data:
+Claim matching supports only claims of type **string or list of string**. You can't match numbers or booleans directly, and there are no comparisons (no "`exp` is within 7 days", no "`level` ≥ 3"). Nested objects *are* reachable via `request.auth.claims[a][b]`, but the leaf still has to be a string or list of strings.
 
-```json
-{
-  "user": {
-    "department": "engineering"
-  }
-}
-```
+**Workaround:** Have the IdP emit the decision as a string claim (`"tier": "gold"`), or use [ext_authz](/blog/istio-ext-authz-guide/) for real logic.
 
-You can't directly match `user.department`. **Workaround:** Flatten your JWT claims at the auth provider level, or use [ext_authz](/blog/istio-ext-authz-guide/) for complex logic.
+### 2. No Cross-Attribute Comparisons
 
-### 2. No Negative Matching
+A policy can't say "claim X equals path segment Y" or "claim X equals header Z". Every value you match against must be written in the policy. This is why tenant isolation needs per-tenant rules or code.
 
-You can list allowed values but not disallowed values:
+### 3. Point-in-Time Permissions
 
-```yaml
-# ✅ Works
-when:
-- key: request.auth.claims[role]
-  values: ["admin", "editor"]
-
-# ❌ Doesn't work
-when:
-- key: request.auth.claims[role]
-  notValues: ["viewer"]
-```
-
-**Workaround:** Use a DENY-type AuthorizationPolicy for explicit denials.
-
-### 3. Limited Data Types
-
-AuthorizationPolicy matches only string and array claims. It can't match:
-- Nested objects
-- Numeric ranges
-- Complex logic (e.g., "expiry is within 7 days")
-
-**Workaround:** For complex logic, use [ext_authz](/blog/istio-ext-authz-guide/) service.
+Claims reflect the user's permissions **when the token was issued**. Revocations take effect only when the token expires (see Best Practice 6).
 
 ---
 
@@ -554,10 +649,12 @@ AuthorizationPolicy matches only string and array claims. It can't match:
 
 | Use Case | Custom Claims | ext_authz |
 |----------|---------------|-----------|
-| Simple role/tenant checks | ✅ Use this | Overkill |
+| Simple role checks | ✅ Use this | Overkill |
+| Tenant isolation, few tenants | ✅ Per-tenant rules | Works |
+| Tenant isolation, many tenants | ❌ Can't compare claim to path | ✅ Use this |
 | Complex business logic | ❌ Can't do | ✅ Use this |
-| Database lookups | ❌ Can't do | ✅ Use this |
-| Nested JWT claims | ❌ Can't do | ✅ Use this |
+| Database lookups / revocation checks | ❌ Can't do | ✅ Use this |
+| Numeric comparisons on claims | ❌ Can't do | ✅ Use this |
 | Per-user rate limiting | ❌ Can't do | ✅ Use this |
 | Static claim matching | ✅ Use this | Works, but slower |
 
@@ -565,9 +662,9 @@ AuthorizationPolicy matches only string and array claims. It can't match:
 
 ## Conclusion
 
-Custom JWT claims let you move authorization logic into the token. Instead of hardcoding RBAC rules, your permissions travel with the request. `RequestAuthentication` validates the token, and `AuthorizationPolicy` makes decisions based on claims.
+Custom JWT claims let you move authorization data into the token. `RequestAuthentication` validates the token. `AuthorizationPolicy` makes decisions on its claims, using `requestPrincipals` and rules with non-overlapping scopes.
 
-For simple cases — role-based access, tenant isolation, audience restrictions — this is powerful and lightweight. For complex logic, fall back to an external [ext_authz service](/blog/istio-ext-authz-guide/).
+For simple cases this is powerful and lightweight: role-based access, a handful of tenants, audience restrictions. Remember its edges: tokenless requests aren't rejected unless a policy requires a principal, claims can't be compared to the URL, and permissions live until the token expires. For anything beyond that, use an external [ext_authz service](/blog/istio-ext-authz-guide/).
 
 ---
 

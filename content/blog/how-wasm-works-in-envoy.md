@@ -5,7 +5,7 @@ draft: false
 tags: ["envoy", "wasm", "proxy-wasm", "istio", "architecture"]
 categories: ["operations"]
 author: "Service Mesh Blog"
-description: "A deep dive into how WASM is integrated into Envoy — the proxy-wasm ABI, the sandbox model, V8 and Wasmtime runtimes, memory isolation, and the real limitations you'll hit in production."
+description: "A deep dive into how WASM is integrated into Envoy — the proxy-wasm ABI, the sandbox model, runtimes, memory isolation, failure policies, and the real limitations you'll hit in production."
 ShowToc: true
 TocOpen: false
 ---
@@ -14,12 +14,18 @@ TocOpen: false
 
 Envoy is written in C++. Historically, if you wanted to add custom logic — a custom auth check, a header transformation, a proprietary rate limiter — you had two options:
 
-1. **Fork Envoy** and write a native C++ filter. Compile the entire binary. Maintain your fork across every upstream release.
-2. **Use Lua filters** — Envoy's embedded Lua scripting. Limited API surface, no type safety, poor debugging, and Lua's single-threaded runtime becomes a bottleneck.
+1. **Write a native C++ filter** and build your own Envoy binary. You don't have to fork the repo (out-of-tree builds such as [envoy-filter-example](https://github.com/envoyproxy/envoy-filter-example) link your filter against upstream Envoy), but you still own a custom Bazel build and must rebuild and redistribute it on every Envoy release.
+2. **Use Lua filters** — Envoy's embedded Lua scripting. Each worker thread runs its own Lua state, so it isn't a cross-thread bottleneck, but the API surface is limited, there's no type safety, and debugging is poor.
 
-Neither option scales for organizations running Envoy at the edge and as a sidecar in service mesh. Teams need a way to safely extend Envoy **without rebuilding it** and **without compromising stability**.
+Today there are more options than those two:
 
-WebAssembly solves this by providing a sandboxed, portable execution environment that runs inside Envoy's process. You write your filter in Rust, Go, C++, or AssemblyScript, compile it to a `.wasm` binary, and Envoy loads it at runtime.
+- **External processing**: `ext_authz` and `ext_proc` call out to a separate gRPC/HTTP service, at the cost of a network hop.
+- **The Envoy Go filter** (`envoy.filters.http.golang`): native Go code loaded as a shared library.
+- **[Dynamic modules](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/advanced/dynamic_modules)**: native shared libraries (with official C++, Go and Rust SDKs) loaded at runtime through a C ABI that Envoy commits not to break. They run at native speed but are **not sandboxed**. Envoy treats them as fully trusted code in its own address space.
+
+WASM's niche among these is the combination of **no custom Envoy build**, **in-process execution** and **a sandbox**.
+
+WebAssembly provides this by providing a sandboxed, portable execution environment that runs inside Envoy's process. You write your filter in Rust, Go, C++, or AssemblyScript, compile it to a `.wasm` binary, and Envoy loads it at runtime.
 
 But how does this actually work under the hood?
 
@@ -37,7 +43,7 @@ graph LR
         F1["Native Filter 1\n(Router)"] --> WF
         subgraph Sandbox["WASM Sandbox"]
             WF["WASM Filter"]
-            VM["WASM VM\n(V8 / Wasmtime)"]
+            VM["WASM VM\n(V8 in stock Envoy)"]
             MOD[".wasm module"]
             WF --- VM --- MOD
         end
@@ -55,13 +61,13 @@ graph LR
     style F2 fill:#fff,stroke:#616161
 ```
 
-A WASM filter sits in the same filter chain as native C++ filters. From Envoy's perspective, it's just another filter. The difference is that the WASM filter's logic runs inside a **virtual machine** (V8 or Wasmtime) that enforces strict isolation.
+A WASM filter sits in the same filter chain as native C++ filters. From Envoy's perspective, it's just another filter. The difference is that the WASM filter's logic runs inside a **virtual machine** (V8 in official Envoy and Istio builds) that enforces strict memory isolation.
 
 Key architectural properties:
 
 - The WASM module runs **in-process** with Envoy — no IPC, no network hops
 - Each worker thread gets its **own WASM VM instance** — no cross-thread contention
-- The WASM module has **zero direct access** to Envoy's memory, file system, or network
+- The WASM module has **zero direct access** to Envoy's memory, file system, or network. It does, however, see every header and body it's attached to, and it can make outbound calls through the host (see [What the Sandbox Does NOT Prevent](#what-the-sandbox-does-not-prevent))
 - All interaction between the WASM module and Envoy happens through a strictly defined ABI
 
 ---
@@ -161,7 +167,7 @@ Every data exchange goes through copy operations. The WASM module never directly
 
 ## The Sandbox: How WASM Isolation Works
 
-WASM in Envoy provides a true sandbox. This isn't just "we made it hard to escape" — the isolation is enforced by the WASM specification itself at the instruction level.
+WASM in Envoy provides a true *memory* sandbox. This isn't just "we made it hard to escape" — the isolation is enforced by the WASM specification itself at the instruction level. Keep in mind that memory isolation isn't data isolation: the sandbox stops a filter from corrupting Envoy, not from reading or forwarding the traffic you hand it.
 
 ### Linear Memory Model
 
@@ -209,20 +215,23 @@ The WASM instruction set enforces this boundary. Every memory access in WASM is 
 | File system access | No filesystem ABI exposed by proxy-wasm |
 | Network access | Only via `proxy_dispatch_http_call` — Envoy controls the connection |
 | Reading other WASM modules' memory | Each VM instance has its own isolated linear memory |
-| Infinite loops | `proxy_set_tick_period` and runtime timeouts can detect stuck modules |
-| Stack overflow | WASM has a fixed, bounded call stack enforced by the runtime |
+| Stack overflow | WASM has a fixed, bounded call stack enforced by the runtime. Overflow traps (and the VM is then marked failed, see below) |
 
 ### What the Sandbox Does NOT Prevent
 
-- **CPU exhaustion** — A WASM module can consume CPU cycles within its execution. Envoy does not enforce per-module CPU quotas.
-- **Memory growth** — The WASM module can request more linear memory (up to the configured limit). If the limit is too high, it can pressure the host process.
+- **Infinite loops and CPU exhaustion** — Envoy has no execution timeout or watchdog for Wasm code, and no per-module CPU quota. A tick timer (`proxy_set_tick_period`) is a callback the module asks for. It can't interrupt a module that's already running. A stuck loop pins that worker's event loop and stalls **every connection on that worker**. Keep loops bounded, review for them, and load-test.
+- **Memory growth** — The WASM module can grow its linear memory up to the module's declared maximum, which pressures the host process.
 - **Slow responses** — A filter that calls `proxy_dispatch_http_call` and doesn't handle timeouts can stall the request.
+- **Data exfiltration** — A filter sees every header and body it's attached to: bearer tokens, cookies, PII. `proxy_dispatch_http_call` can reach any cluster the proxy knows about, which in an Istio sidecar means every outbound service and sometimes external hosts. The real security boundary is **trust in the module's supply chain**. Pin modules by digest (`sha256` on the `WasmPlugin`, or `@sha256:` in the `url`), sign the artifacts, and control who can push to the registry.
+- **Host-side bugs** — The sandbox protects Envoy from the guest, not from bugs in the host side (V8, proxy-wasm-cpp-host). Those can still crash the process.
 
 ---
 
 ## WASM Runtimes: V8 vs Wasmtime vs wamr
 
-Envoy supports multiple WASM runtimes. The runtime is the engine that actually compiles and executes the `.wasm` binary.
+Envoy's code base supports multiple WASM runtimes. The runtime is the engine that actually compiles and executes the `.wasm` binary.
+
+> **What you actually get:** according to Envoy's [Wasm API reference](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/wasm/v3/wasm.proto), Wasmtime and WAMR are **not enabled in the official Envoy build**, and Istio's proxy doesn't ship them either. In stock Envoy and Istio, **V8 is the only sandboxed runtime available**. Using Wasmtime or WAMR means building a custom Envoy, which undercuts the "no custom build" argument for choosing WASM in the first place.
 
 ### V8 (Default)
 
@@ -240,7 +249,7 @@ envoy.wasm.runtime.v8
 
 ### Wasmtime
 
-Wasmtime is Mozilla's standalone WASM runtime, built on the Cranelift compiler backend.
+Wasmtime is the [Bytecode Alliance](https://bytecodealliance.org/)'s standalone WASM runtime, built on the Cranelift compiler backend. Requires a custom Envoy build (see above).
 
 ```
 envoy.wasm.runtime.wasmtime
@@ -258,6 +267,7 @@ envoy.wasm.runtime.wasmtime
 envoy.wasm.runtime.wamr
 ```
 
+- **Availability**: Requires a custom Envoy build (see above)
 - **Target**: Resource-constrained environments
 - **Compilation strategy**: Interpreter mode or AOT
 - **Performance**: Slower than V8/Wasmtime in JIT mode but very lightweight
@@ -365,7 +375,7 @@ value, cas, err := proxywasm.GetSharedData("rate_limit_count")
 
 The shared KV store uses **compare-and-swap (CAS)** for thread safety. Each value has a CAS token — if the value was modified since you last read it, your write will fail, and you must retry.
 
-**Important limitation**: The shared KV store is **per-VM, not per-cluster**. If you have 10 Envoy instances, each has its own independent KV store. There is no built-in distributed state mechanism.
+**Scope**: The shared KV store is **process-local and keyed by `vm_id`**. Every worker thread and every plugin in the same Envoy process that uses the same `vm_id` sees the same data. That's why it works as a cross-worker mechanism. A *different* module can read it only if it's configured with the same `vm_id`. It is **not shared across Envoy instances**: with 10 Envoy pods, you have 10 independent stores and no built-in distributed state.
 
 ### Shared Queues
 
@@ -388,7 +398,7 @@ Shared queues enable producer-consumer patterns between filters within the same 
 
 ### 1. No Envoy Fork Required
 
-This is the headline advantage. Maintaining a custom Envoy fork is operationally expensive — you need to track upstream releases, resolve merge conflicts in C++ code, maintain CI/CD pipelines for the custom binary, and manage the distribution of custom builds. WASM eliminates all of this.
+This is the headline advantage. Maintaining a custom Envoy build (whether a fork or an out-of-tree build) is operationally expensive. You track upstream releases, fix breakage in Envoy's internal C++ APIs, maintain CI/CD pipelines for the custom binary, and distribute it. WASM avoids all of this. (Dynamic modules also avoid the custom build, but without a sandbox.)
 
 ### 2. Language Flexibility
 
@@ -396,8 +406,8 @@ You're not limited to C++. The proxy-wasm ecosystem supports:
 
 | Language | SDK | Maturity |
 |----------|-----|----------|
-| Rust | proxy-wasm-rust-sdk | Production-ready, best performance |
-| Go | proxy-wasm-go-sdk (via TinyGo) | Production-ready, easiest to learn |
+| Rust | proxy-wasm-rust-sdk | Production-ready |
+| Go | [proxy-wasm/proxy-wasm-go-sdk](https://github.com/proxy-wasm/proxy-wasm-go-sdk) (upstream Go 1.24+, `wasip1`) | Production use reported; requires Envoy ≥ 1.33 |
 | C++ | proxy-wasm-cpp-sdk | Production-ready |
 | AssemblyScript | proxy-wasm-assemblyscript-sdk | Experimental |
 
@@ -407,7 +417,17 @@ Push a new `.wasm` binary via xDS, and Envoy loads it without restart. In-flight
 
 ### 4. Safety Through Isolation
 
-A bug in a native C++ filter can segfault Envoy, crash the process, and take down every connection on that proxy. A bug in a WASM filter is contained within the sandbox. The worst case is that the filter produces incorrect results or runs out of memory — Envoy itself keeps running.
+A bug in a native C++ filter can segfault Envoy, crash the process, and take down every connection on that proxy. A memory-safety bug in a WASM filter is contained within the sandbox: Envoy itself keeps running.
+
+**But "Envoy keeps running" doesn't mean "traffic keeps flowing."** When a module traps or panics, its VM is marked failed, and what happens next depends on the failure policy:
+
+| Envoy `failure_policy` | Istio `WasmPlugin.failStrategy` | After a VM failure |
+|---|---|---|
+| `UNSPECIFIED` (default) = `FAIL_CLOSED` | `FAIL_CLOSE` | **Every subsequent request through that plugin gets a 503** until the VM is replaced |
+| `FAIL_OPEN` | `FAIL_OPEN` | The plugin is bypassed and the filter chain continues |
+| `FAIL_RELOAD` | `FAIL_RELOAD` | A new VM is created for the next request, with backoff (runtime errors only; other failures fall back to fail-closed) |
+
+So with the defaults, a panicking filter turns into a 503 outage for that filter's traffic. Choose the policy deliberately. `FAIL_OPEN` is fine for an optional enrichment filter, but **never use it for authentication or authorization filters**: a crash would silently disable the check. (Sources: Envoy [`wasm.proto`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/wasm/v3/wasm.proto), Istio [WasmPlugin reference](https://istio.io/latest/docs/reference/config/proxy_extensions/wasm-plugin/).) And as noted above, host-side bugs can still crash the process.
 
 ### 5. Portable Across Proxies
 
@@ -423,13 +443,13 @@ WASM binaries can be stored in OCI-compatible registries (Docker Hub, GHCR, ECR)
 
 ### 1. Performance Overhead
 
-Every interaction between the WASM module and Envoy involves a **context switch** across the sandbox boundary and **memory copies**. Reading a header requires:
+Every interaction between the WASM module and Envoy is a **host call** across the sandbox boundary, usually with **memory copies**. A host call is a function call through a runtime trampoline, not a kernel-level context switch, but it's still far more work than a pointer dereference. Reading a header requires:
 1. WASM calls `proxy_get_header_map_value`
 2. Envoy looks up the header value
 3. Envoy copies the value into WASM linear memory
 4. Control returns to WASM
 
-For a native C++ filter, this is a direct pointer dereference. The overhead per host function call is small (~100-500ns), but it adds up in filters that make many ABI calls per request. See our [benchmark post](/blog/native-vs-wasm-filter-benchmark/) for concrete numbers.
+For a native C++ filter, this is a direct pointer dereference. Each host call is cheap on its own, but the cost adds up in filters that make many ABI calls per request or touch bodies. Measure it for your filter rather than relying on a per-call rule of thumb. See our [benchmark post](/blog/native-vs-wasm-filter-benchmark/) for end-to-end numbers on a small header filter.
 
 ### 2. Limited API Surface
 
@@ -448,28 +468,29 @@ WASM debugging tools are immature compared to native C++ debugging:
 - No `gdb` / `lldb` attach to WASM modules running inside Envoy
 - Stack traces from WASM panics are often opaque (numeric function indices, not symbol names)
 - Logging via `proxy_log` is your primary debugging tool
-- The TinyGo compiler (used for Go SDK) has its own quirks and incompatibilities with standard Go libraries
 
-### 4. TinyGo Limitations (for Go SDK)
+### 4. Go Toolchain Constraints (for Go SDK)
 
-If you're using the Go SDK, you're compiling with TinyGo, not the standard Go compiler. TinyGo doesn't support the full Go standard library:
+The original `tetratelabs/proxy-wasm-go-sdk` was **archived in April 2025**. Its successor, [`github.com/proxy-wasm/proxy-wasm-go-sdk`](https://github.com/proxy-wasm/proxy-wasm-go-sdk), targets the **upstream Go compiler (1.24+)** using Go's WASI reactor support, and it needs a host with matching support (Envoy ≥ 1.33):
 
-- No `net/http` — you can't make HTTP calls with Go's standard client
-- No `encoding/json` with reflection — use `gjson` or manual parsing
-- No goroutines with full concurrency support
-- Limited `fmt` package
-- No `os` or `io/ioutil`
+```bash
+GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o plugin.wasm .
+```
 
-These limitations catch many Go developers by surprise.
+Even with upstream Go, the sandbox still constrains you. There are no sockets, so `net/http` clients and database drivers don't work and outbound calls go through `proxywasm.DispatchHttpCall`. Each VM is single-threaded, so goroutines give you no parallelism (see [Thread Model Constraints](#6-thread-model-constraints)). Check the SDK's [OVERVIEW](https://github.com/proxy-wasm/proxy-wasm-go-sdk/blob/main/doc/OVERVIEW.md) for current caveats.
+
+> **Legacy note for TinyGo users:** if you're still on the archived TinyGo-based SDK, you'll recognize its limits: an incomplete standard library (reflection-based `encoding/json`, `net/http` and `os` don't work as expected) and its own compiler quirks. That's a good reason to migrate.
 
 ### 5. Memory Overhead
 
-Each WASM VM instance consumes memory for the runtime itself (~2-4MB) plus the module's linear memory. In a service mesh with hundreds of sidecars, each running multiple WASM filters, this adds up:
+Each WASM VM instance consumes memory for the runtime plus the module's linear memory. Envoy creates one VM per **distinct (`vm_id`, module code) pair**, not per filter: plugins that share a `vm_id` and the same code share a VM. That VM exists once on the main thread (where config is loaded) and is cloned once per worker thread:
 
 ```
-Memory per sidecar = (VM runtime memory + linear memory) × number of filters × workers
-Example: (3MB + 1MB) × 2 filters × 4 workers = 32MB additional memory per sidecar
+Memory per sidecar ≈ Σ over distinct (vm_id, code) pairs:
+                       (per-VM runtime overhead + linear memory) × (workers + 1)
 ```
+
+The per-VM overhead depends on the runtime, the module and its heap usage, so measure it. Compare sidecar RSS with and without the plugin at your real `concurrency`. In a mesh with hundreds of sidecars, this adds up.
 
 ### 6. No Direct Network Access
 
@@ -485,27 +506,33 @@ This means you can't use your language's native HTTP client libraries, database 
 
 Beyond the architectural advantages and disadvantages, there are specific limitations in today's proxy-wasm and Envoy WASM implementation that you should be aware of:
 
-### 1. ABI Version Fragmentation
+### 1. ABI Versions
 
-The proxy-wasm ABI has gone through multiple versions (0.1.0, 0.2.0, 0.2.1). SDKs target specific ABI versions, and Envoy versions support specific ABI versions. Mixing incompatible versions results in silent failures or crashes:
+The proxy-wasm ABI has gone through multiple versions (0.1.0, 0.2.0, 0.2.1). Each module exports a `proxy_abi_version_X_Y_Z` marker, and Envoy (via proxy-wasm-cpp-host) supports 0.1.0, 0.2.0 and 0.2.1 side by side and has done so for many releases. A mismatch isn't a silent crash:
 
 ```
-SDK compiled for ABI 0.2.1  +  Envoy supporting ABI 0.2.0  =  💥
+Module with an ABI version the host doesn't know  →  module fails to load,
+the config is rejected (xDS NACK, or startup failure)  →  check the Envoy logs
 ```
 
-There is no graceful version negotiation — you need to ensure your SDK, compilation target, and Envoy version all align. The Istio `WasmPlugin` CRD does not validate ABI compatibility at apply time.
+The real gotchas are elsewhere: an SDK may need *newer host imports* than your Envoy has (the upstream-Go SDK needs Envoy ≥ 1.33, for example), and the Istio `WasmPlugin` CRD doesn't validate any of this at apply time. You find out when the proxy rejects the config, so watch the logs and `istioctl proxy-status` after rollout.
 
-### 2. No Streaming Body Processing
+### 2. Body Processing: Streaming by Default, Buffering on Request
 
-While the ABI has `proxy_on_request_body` and `proxy_on_response_body`, the current implementation in most SDKs **buffers the entire body** before invoking your callback. True streaming (processing body chunks as they arrive without buffering) is possible but tricky — you need to return `StopIterationAndBuffer` or `StopIterationAndWatermark` and handle chunk reassembly yourself.
+`proxy_on_request_body` and `proxy_on_response_body` are called **per chunk** as data arrives, with the chunk size and an `end_of_stream` flag. The SDKs don't buffer anything for you. Streaming is the default.
 
-For large payloads (file uploads, video streams), this buffering can consume significant memory in the WASM linear memory space.
+If you need the **whole body** (to parse JSON, say), return `Pause` (StopIteration) from the body callback until `end_of_stream` is true. Envoy then accumulates the chunks for you. That buffered case has two costs:
+
+- **Buffer limits apply.** If the buffered body exceeds the connection's buffer limit, Envoy fails the request: 413 when buffering a request, 500 when buffering a response.
+- **Memory.** Reading the full body copies it into WASM linear memory, on top of Envoy's own buffer. For large payloads (file uploads, video streams), that adds up quickly. Process them in streaming fashion or hand them to `ext_proc`.
 
 ### 3. Limited Observability of WASM Itself
 
 Envoy exposes some WASM-related stats:
-- `wasm.envoy_wasm_runtime_*` — runtime-level metrics
-- `wasm.*` — custom metrics defined by your filter
+- `wasm.envoy.wasm.runtime.v8.created` / `wasm.envoy.wasm.runtime.v8.active`: VM lifecycle counters for the V8 runtime. Recent Envoy releases add more lifecycle stats (crash and memory-size counters) under the same prefix.
+- Custom metrics your filter defines through `proxy_define_metric` are **not** under `wasm.*`. Envoy stores them under an internal `wasmcustom` namespace and strips that prefix from `/stats` output, so they appear under the name you gave them.
+
+Check your Envoy version's `/stats` output for the exact set.
 
 But there's no built-in profiling of WASM execution. You can't easily answer:
 - How much CPU time did my WASM filter consume per request?
@@ -516,22 +543,22 @@ You end up building your own instrumentation using `proxy_get_current_time_nanos
 
 ### 4. No Cross-VM State
 
-As mentioned earlier, the shared KV store is local to a single Envoy instance. There is no proxy-wasm mechanism for sharing state across Envoy instances. If your filter needs distributed state (e.g., global rate limiting counters), you must call an external service via `proxy_dispatch_http_call`.
+As mentioned earlier, the shared KV store is local to a single Envoy process. There is no proxy-wasm mechanism for sharing state across Envoy instances. If your filter needs distributed state, it must call an external service via `proxy_dispatch_http_call`. For global rate limiting specifically, don't build it in WASM at all: use Envoy's native `ratelimit` filter with a rate limit service.
 
 ### 5. Cold Start Latency
 
 When a WASM module is loaded for the first time (or after a config update), the WASM runtime must:
 1. Parse and validate the bytecode
-2. JIT-compile (V8) or AOT-load (Wasmtime) the native code
-3. Instantiate the module and call `proxy_on_vm_start`
+2. Compile it to native code
+3. Instantiate the module and call `proxy_on_vm_start` / `proxy_on_configure`
 
-For a typical 200-500KB WASM module on V8, this takes **10-50ms**. During this time, requests may see increased latency or be queued. In high-churn environments (frequent config updates), this cold start adds up.
+Requests aren't queued behind this. Envoy compiles and instantiates the module **before** it activates the new listener or filter (ECDS) config, so traffic keeps flowing through the old config until the new one is ready. If loading fails, the config is rejected. In Istio, the dominant cold-start cost is usually **fetching the module**: istio-agent pulls the OCI image or HTTP URL and caches it locally before handing Envoy a local file. So what you notice is a delay before the new filter takes effect, plus a burst of registry pulls when many pods roll at once. We haven't published a measurement of compile time for this post, so measure it for your module.
 
 ### 6. Thread Model Constraints
 
-Envoy runs multiple worker threads. Each worker gets its own WASM VM instance. This means:
+Envoy runs multiple worker threads. Each worker gets its own WASM VM instance (cloned from the one loaded on the main thread). This means:
 - State in your filter is **per-worker** by default
-- The shared KV store is the only cross-worker communication mechanism
+- The shared KV store and shared queues (scoped by `vm_id`, process-wide) are the cross-worker communication mechanisms
 - You cannot use language-level concurrency (Go goroutines, Rust async) — the WASM execution is single-threaded within each worker
 
 ### 7. WASI Support is Partial
@@ -553,14 +580,15 @@ While not a hard spec limit, practical constraints exist. V8 has compile-time li
 
 | Use Case | Best Approach |
 |----------|--------------|
-| Simple header manipulation | WASM filter — fast to build, safe to deploy |
-| Custom auth with external callout | WASM or `ext_authz` — WASM if logic is simple, ext_authz for complex auth |
-| Heavy payload transformation | `ext_proc` — avoids WASM memory limits |
-| Global rate limiting | External service via `ext_authz` or gRPC callout — WASM can't do distributed state |
-| Latency-critical path (<1ms budget) | Native C++ filter — eliminates sandbox overhead |
-| Team doesn't know C++ | WASM (Rust or Go SDK) |
-| Need to update filter logic frequently | WASM — hot-reload without proxy restart |
-| Complex business logic with many dependencies | `ext_proc` or sidecar service — avoid TinyGo/WASM library limitations |
+| Simple header manipulation | WASM filter (fast to build, sandboxed), or a built-in filter if one already does it |
+| Custom auth with external callout | WASM or `ext_authz`: WASM if logic is simple, ext_authz for complex auth |
+| Heavy payload transformation | `ext_proc`: avoids WASM memory and buffering limits |
+| Global rate limiting | Envoy's native `ratelimit` filter with a rate limit service (RLS). WASM can't do distributed state |
+| Latency-critical path, trusted code | Dynamic module (native speed, loaded at runtime, no custom Envoy build, **no sandbox**) or an in-tree / out-of-tree native C++ filter |
+| Team doesn't know C++ | WASM (Rust or Go SDK), the Envoy Go filter, or a dynamic module in Go/Rust if you trust the code |
+| Need to update filter logic frequently | WASM: hot-reload without proxy restart |
+| Untrusted or third-party filter code | WASM: the only in-process option with a sandbox |
+| Complex business logic with many dependencies | `ext_proc` or a separate service, so you avoid in-sandbox library limitations |
 
 ---
 
@@ -588,7 +616,7 @@ This compiles to WASM bytecode that:
 3. Envoy's implementation:
    - Reads the key from WASM linear memory at offset `0x1000`, length 12
    - Looks up `"x-request-id"` in the request's header map
-   - Allocates space in WASM linear memory for the value (by calling the WASM module's `malloc`)
+   - Allocates space in WASM linear memory for the value by calling the module's exported allocator (`proxy_on_memory_allocate`, or `malloc` if the module exports one; the SDK provides it)
    - Copies the header value into that allocated space
    - Writes the pointer and length to `0x2000` and `0x2004`
 4. Control returns to WASM, which reads the value from the pointer stored at `0x2000`
@@ -599,9 +627,9 @@ This copy-based interaction is why WASM filters are slower than native filters f
 
 ## Conclusion
 
-WASM in Envoy is not magic — it's a well-defined sandbox built on a strict ABI contract. The proxy-wasm specification provides the interface, V8 or Wasmtime provides the execution engine, and WASM's linear memory model provides the isolation.
+WASM in Envoy is not magic — it's a well-defined sandbox built on a strict ABI contract. The proxy-wasm specification provides the interface, V8 (in stock Envoy and Istio) provides the execution engine, and WASM's linear memory model provides the isolation.
 
-For most teams extending Envoy in a service mesh, WASM is the right choice. The performance overhead is real but manageable (see our [benchmark](/blog/native-vs-wasm-filter-benchmark/)), and the operational benefits — no fork maintenance, hot-reload, language choice, safety — outweigh the cost for all but the most latency-sensitive paths.
+For many teams extending Envoy in a service mesh, WASM is a good default: the performance overhead is real but usually small relative to millisecond budgets (see our [benchmark](/blog/native-vs-wasm-filter-benchmark/)), and you get no custom Envoy build, hot-reload, language choice, and memory safety. Just remember what the sandbox doesn't give you. A failed VM fails closed by default, an infinite loop stalls a worker, and the filter can read everything you route through it. And if you trust the code and need native speed, dynamic modules are now a credible alternative.
 
 The key is understanding the limitations: the ABI boundary is both your safety net and your constraint. Design your filters to minimize host function calls, keep your module lean, and reach for `ext_proc` or external services when you need capabilities beyond what the sandbox provides.
 
