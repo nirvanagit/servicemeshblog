@@ -109,7 +109,7 @@ openssl s_client -connect gateway.example.com:443 \
 
 Pod-to-pod mTLS needs a workload certificate, so `s_client` from outside is awkward. Capturing the handshake is simpler. The **ServerHello's `key_share` extension shows the group the server picked**.
 
-All containers in a pod share one network namespace, so an ephemeral debug container sees the same traffic as the sidecar. It does need packet-capture capabilities, which is what `--profile=netadmin` grants. Namespaces that enforce the `restricted` Pod Security Standard will reject it.
+All containers in a pod share one network namespace, so an ephemeral debug container sees the same traffic as the sidecar. It does need packet-capture capabilities (`NET_ADMIN`/`NET_RAW`), which is what `--profile=netadmin` grants. Namespaces that enforce the **Baseline or Restricted** Pod Security Standard will reject it, and so will a policy engine such as Kyverno or Gatekeeper that blocks added capabilities. You may need a temporary exception, or a non-production cluster.
 
 Pick the pod that **receives** the traffic you care about, then attach a long-running debug container with a known name:
 
@@ -120,20 +120,28 @@ kubectl debug -n bookinfo "$POD" --image=nicolaka/netshoot \
   --profile=netadmin --container=pcap -- sleep infinity
 ```
 
-Then stream the capture straight to your machine. Don't pass `-t`: a TTY would corrupt the binary output.
+Then stream the capture straight to your machine. Don't pass `-t`: a TTY would corrupt the binary output. Without a TTY, Ctrl-C only stops your local `kubectl exec`, and tcpdump can keep running in the pod, so **bound the capture** with a time limit:
 
 ```bash
 kubectl exec -n bookinfo "$POD" -c pcap -- \
-  tcpdump -i eth0 -s 0 -U -w - 'tcp port 9080' > mtls.pcap
-# generate some traffic, then Ctrl-C
+  timeout 60 tcpdump -i eth0 -s 0 -U -w - 'tcp port 9080' > mtls.pcap
+# generate some traffic, then wait for the 60 seconds to run out
 ```
 
-Running `sleep infinity` as the container's main process keeps it alive after you stop tcpdump. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it.
+Running `sleep infinity` as the container's main process keeps it alive between captures. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it.
 
-Filter the file on the hybrid group's codepoint, **4588 (0x11EC)**:
+**Clean up when you're done.** Ephemeral containers can't be removed from a pod. Stop the debug container so it no longer holds its network capabilities, or roll the pod:
 
 ```bash
-tshark -r mtls.pcap -Y 'tls.handshake.type == 2' \
+kubectl exec -n bookinfo "$POD" -c pcap -- kill 1
+# or delete the pod and let its Deployment recreate it:
+# kubectl delete pod -n bookinfo "$POD"
+```
+
+Filter the file on the hybrid group's codepoint, **4588 (0x11EC)**. Port 9080 isn't a port Wireshark associates with TLS, so tell tshark to decode it as TLS. Otherwise the filter can silently return nothing:
+
+```bash
+tshark -r mtls.pcap -d tcp.port==9080,tls -Y 'tls.handshake.type == 2' \
   -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group
 ```
 
@@ -151,8 +159,14 @@ Capture port 15008 on the **workload pod** instead, using the same debug-contain
 
 ```bash
 kubectl exec -n bookinfo "$POD" -c pcap -- \
-  tcpdump -i eth0 -s 0 -U -w - 'tcp port 15008' > hbone.pcap
+  timeout 60 tcpdump -i eth0 -s 0 -U -w - 'tcp port 15008' > hbone.pcap
+
+# decode HBONE's port as TLS when filtering
+tshark -r hbone.pcap -d tcp.port==15008,tls -Y 'tls.handshake.type == 2' \
+  -T fields -e ip.src -e ip.dst -e tls.handshake.extensions_key_share_group
 ```
+
+Clean up the debug container afterwards, as in the sidecar section.
 
 ztunnel is not Envoy. It has its own TLS stack, so its defaults can differ from the sidecars'. Check it separately.
 
@@ -216,14 +230,14 @@ Partners integrating machine-to-machine through your gateway are the most likely
 **The constraint comes first: `COMPLIANCE_POLICY` is an istiod-wide setting.** Turning on `pqc` enforces it on every proxy that istiod configures, **gateways included**, in the same step. You can't stage it hop by hop with that one switch. If you need the mesh enforced while the public edge still accepts classical clients, you have to separate the edge first:
 
 - **Terminate external TLS in front of the mesh.** A front proxy or cloud load balancer that you configure separately takes classical TLS from clients and opens PQ connections into the mesh. This is the simplest option.
-- **Run the public ingress under a separate control-plane revision** without `pqc`. Its Envoy still *offers* the hybrid group by default, so its connections into an enforcing mesh should still negotiate PQ. Test this carefully, since you are deliberately running mixed policies.
+- **Run the public ingress under a separate control-plane revision** without `pqc`. Its connections into an enforcing mesh only work if its Envoy still *offers* the hybrid group, which holds **only if** that revision's Envoy is new enough to include `X25519MLKEM768` in its defaults **and** nothing (such as `meshConfig.tlsDefaults.ecdhCurves`) overrides the curve list for it. If either fails, the mesh rejects gateway traffic. Verify with a capture before relying on it, since you are deliberately running mixed policies.
 
 ```mermaid
 graph TD
     A["1. Observe<br/>Capture handshakes, list the groups<br/>actually negotiated per hop"] --> B["2. Upgrade<br/>Istio ≥ 1.27, base images, OpenSSL ≥ 3.5,<br/>Go ≥ 1.24, JDK 27, partner clients"]
     B --> C["3. Decide the edge<br/>Front proxy or separate gateway revision<br/>if external clients still need classical TLS"]
     C --> D["4. Enforce in the mesh<br/>COMPLIANCE_POLICY=pqc<br/>(applies to every istiod-managed proxy)"]
-    D --> E["5. Tighten the edge<br/>Require PQ at the front proxy once<br/>external clients are confirmed"]
+    D --> E["5. Tighten the edge<br/>Require PQ at the front proxy, or move the<br/>gateway onto the pqc revision, once<br/>external clients are confirmed"]
 ```
 
 If every external client is already PQ-capable, skip step 3 and enforce everything at once.
