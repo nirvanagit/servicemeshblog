@@ -117,7 +117,7 @@ Pick the pod that **receives** the traffic you care about, then attach a long-ru
 POD=$(kubectl get pod -n bookinfo -l app=reviews -o jsonpath='{.items[0].metadata.name}')
 
 kubectl debug -n bookinfo "$POD" --image=nicolaka/netshoot \
-  --profile=netadmin --container=pcap -- sleep infinity
+  --profile=netadmin --container=pcap -- sleep 3600
 ```
 
 Then stream the capture straight to your machine. Don't pass `-t`: a TTY would corrupt the binary output. Without a TTY, Ctrl-C only stops your local `kubectl exec`, and tcpdump can keep running in the pod, so **bound the capture** with a time limit:
@@ -128,14 +128,19 @@ kubectl exec -n bookinfo "$POD" -c pcap -- \
 # generate some traffic, then wait for the 60 seconds to run out
 ```
 
-Running `sleep infinity` as the container's main process keeps it alive between captures. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it.
+Running `sleep 3600` as the container's main process keeps it alive between captures for up to an hour. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it. The one-hour limit is deliberate: the debug container stops on its own even if you forget to clean up.
 
-**Clean up when you're done.** Ephemeral containers can't be removed from a pod. Stop the debug container so it no longer holds its network capabilities, or roll the pod:
+**Clean up when you're done.** Ephemeral containers can't be removed from a pod, and you can't reliably stop this one from inside: `sleep` is the first process in its container, and Linux ignores signals to that process unless it has set a handler, which `sleep` hasn't. So `kill 1` does nothing. Delete the pod and let its Deployment recreate it:
 
 ```bash
-kubectl exec -n bookinfo "$POD" -c pcap -- kill 1
-# or delete the pod and let its Deployment recreate it:
-# kubectl delete pod -n bookinfo "$POD"
+kubectl delete pod -n bookinfo "$POD"
+```
+
+If you can't delete the pod, the container exits when the hour runs out. Check it has stopped:
+
+```bash
+kubectl get pod -n bookinfo "$POD" \
+  -o jsonpath='{.status.ephemeralContainerStatuses[?(@.name=="pcap")].state}'
 ```
 
 Filter the file on the hybrid group's codepoint, **4588 (0x11EC)**. Port 9080 isn't a port Wireshark associates with TLS, so tell tshark to decode it as TLS. Otherwise the filter can silently return nothing:
