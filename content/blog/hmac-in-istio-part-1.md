@@ -5,7 +5,7 @@ draft: false
 tags: ["hmac", "cryptography", "mtls", "security", "tls"]
 categories: ["security"]
 author: "Service Mesh Blog"
-description: "Series 1/2 of our HMAC series: Learn how HMAC (Hash-Based Message Authentication Code) works and how Istio uses it to guarantee message authenticity and integrity in mTLS connections."
+description: "Series 1/2 of our HMAC series: Learn how HMAC (Hash-Based Message Authentication Code) works, where it actually appears in Istio's TLS 1.3 mTLS (the key schedule and the Finished message), and what protects each record instead (an AEAD tag)."
 ShowToc: true
 TocOpen: false
 ---
@@ -83,38 +83,39 @@ Let's walk through a real scenario with actual numbers.
 **Step 1: Prepare the Key**
 
 ```
-Original key: "mysecret123" (11 characters)
-SHA-256 output is 32 bytes
-Pad key to 32 bytes: 
-  "mysecret123" + 21 zero bytes = 32 bytes total
+Original key: "mysecret123" (11 bytes)
+SHA-256 block size is 64 bytes (its output is 32 bytes,
+but HMAC pads the key to the BLOCK size)
+Pad key to 64 bytes:
+  "mysecret123" + 53 zero bytes = 64 bytes total
 ```
 
 **Step 2: Compute Inner Hash**
 
 ```
 Create inner-padded key by XORing with ipad (0x36):
-padded_key XOR ipad = 32 bytes (each byte XORed with 0x36)
+padded_key XOR ipad = 64 bytes (each byte XORed with 0x36)
 
 Concatenate with message:
 (padded_key XOR ipad) || "Hello Bob, transfer $100"
 
 Hash the result:
 H_inner = SHA256((padded_key XOR ipad) || message)
-        = a3f4b2c7d1e8... (32 bytes in hex)
+        = a3f4b2c7d1e8... (32-byte digest, illustrative value)
 ```
 
 **Step 3: Compute Outer Hash**
 
 ```
 Create outer-padded key by XORing with opad (0x5C):
-padded_key XOR opad = 32 bytes (each byte XORed with 0x5C)
+padded_key XOR opad = 64 bytes (each byte XORed with 0x5C)
 
 Concatenate with inner hash result:
 (padded_key XOR opad) || H_inner
 
 Hash again:
 HMAC = SHA256((padded_key XOR opad) || H_inner)
-     = 7c2e9f1a5b3d... (32 bytes in hex)
+     = 7c2e9f1a5b3d... (32-byte digest, illustrative value)
 ```
 
 **Step 4: Send Message with HMAC**
@@ -215,12 +216,9 @@ the outer hash without knowing K' for opad-padding
 Attack prevented ✓
 ```
 
-### 2. Key Exposure Prevention
+### 2. Two Independent-Looking Keys
 
-Using different XOR patterns (ipad vs opad) ensures:
-- The key is never directly fed to the hash function
-- If the hash function has certain weaknesses, the HMAC remains secure
-- The key is "hidden" inside the padded values
+The key *is* fed to the hash function: `K' XOR ipad` and `K' XOR opad` are hashed directly. What the two different constants buy is that the inner and outer hash calls run under two different derived keys. That structure is what the HMAC security proof relies on, and it is why HMAC stays a secure MAC even with hash functions whose collision resistance has been broken (see the MD5 and SHA-1 note below).
 
 ---
 
@@ -229,7 +227,7 @@ Using different XOR patterns (ipad vs opad) ensures:
 | Property | What It Means |
 |----------|--------------|
 | **Deterministic** | Same key + message always produces the same HMAC output |
-| **One-way** | You cannot reverse an HMAC to recover the key or message |
+| **Key stays secret** | Seeing messages and their HMACs does not reveal the key. The message itself is usually sent in the clear next to the tag: HMAC gives no confidentiality |
 | **Avalanche effect** | Changing even 1 bit in the message completely changes the HMAC |
 | **Fixed output** | HMAC-SHA256 always produces 32 bytes, regardless of message size |
 | **Fast** | Much faster than public-key cryptography (signatures) |
@@ -253,13 +251,14 @@ HMAC:
 ├─ Example: Message remains readable, but has a fingerprint
 └─ Problem: Doesn't hide the message content
 
-Authenticated Encryption (Encryption + HMAC):
-├─ Purpose: Hide content AND prove authenticity
-├─ Example: TLS uses this (AES-256-GCM)
-└─ Benefit: Security + Privacy
+Authenticated Encryption with Associated Data (AEAD):
+├─ Purpose: Hide content AND prove authenticity in one primitive
+├─ Example: AES-GCM, ChaCha20-Poly1305 (used by TLS 1.3)
+├─ Note: the integrity tag comes from GHASH or Poly1305, not HMAC
+└─ Benefit: Security + Privacy, with no way to combine them wrongly
 ```
 
-In practice, you usually use **both together**: encryption hides the message, HMAC proves it's authentic.
+In practice, use an **AEAD**. If you ever have to build it yourself from a cipher plus HMAC, use **encrypt-then-MAC** (compute the HMAC over the ciphertext and verify it before decrypting). The older MAC-then-encrypt order used by TLS CBC suites led to padding-oracle attacks such as Lucky 13.
 
 ### HMAC vs Digital Signature
 
@@ -317,22 +316,23 @@ Setup (before any communication):
 2. Server gives it to the client through a secure channel:
    - In person
    - Email with encryption
-   - Secure portal
-   - Hardcoded in environment variables
+   - A secrets manager (Vault, AWS Secrets Manager, Kubernetes
+     Secrets with encryption at rest)
 
 Once shared:
 3. Client and server both have the same secret
 4. Client computes HMAC using the secret
 5. Server verifies HMAC using the same secret
 
-Example: AWS API authentication
-- AWS generates a secret access key
-- You store it in your ~/.aws/credentials file
-- Your SDK uses it to sign requests with HMAC
-- AWS verifies the signature
+Example: AWS Signature Version 4
+- Your SDK holds a secret access key, ideally a TEMPORARY one
+  issued by STS (an IAM role, IRSA, EKS Pod Identity, SSO)
+- It derives a signing key from it with a chain of HMAC-SHA256 calls
+- It signs each request with HMAC-SHA256
+- AWS recomputes the signature and compares
 ```
 
-**Problem**: If the secret is compromised, all requests can be forged.
+**Problem**: If the secret is compromised, requests can be forged until it is revoked or expires. That is why short-lived credentials beat long-term access keys in `~/.aws/credentials`.
 
 ### 2. TLS Handshake - Dynamic Key Derivation (More Secure)
 
@@ -346,20 +346,23 @@ TLS Handshake Process:
    - They exchange public values (not secrets)
    - Both compute the same "shared secret" mathematically
    
-3. Derive the session key:
-   session_key = KDF(shared_secret, nonces, other_params)
-   - Both sides compute the same session_key
-   - It's unique to this connection
-   - It's never transmitted
-   
-4. Use session_key for HMAC:
-   HMAC = HMAC-SHA256(session_key, data)
-   
+3. Derive the session keys with a KDF (in TLS 1.3 this is HKDF,
+   which is built from HMAC):
+   traffic_keys = HKDF(shared_secret, handshake transcript)
+   - Both sides compute the same keys
+   - They're unique to this connection
+   - They're never transmitted
+
+4. Protect records with those keys. In TLS 1.3 that means an
+   AEAD cipher (AES-GCM or ChaCha20-Poly1305), not a per-record HMAC.
+
 Benefits:
 - No pre-shared secret needed
-- Key is unique per connection
-- If one key is compromised, only that session is affected
-- Forward secrecy: old connections stay secure even if current key is stolen
+- Keys are unique per connection
+- If one session's keys leak, only that session is affected
+- Forward secrecy: because the (EC)DHE values are ephemeral,
+  a later compromise of the LONG-TERM private key (for example
+  the workload certificate key) does not expose past session keys
 ```
 
 **Istio's Approach**: Uses TLS handshakes with mTLS, so session keys are derived automatically. You don't manually manage secrets.
@@ -387,11 +390,13 @@ What does 128 bits of security mean?
 ### 2. Hash Function Quality
 
 ```
-HMAC-MD5:      Not recommended (32-bit output, hash weakened)
-HMAC-SHA-1:    Deprecated (160-bit output, hash weakened)
+HMAC-MD5:      Avoid in new designs (128-bit output)
+HMAC-SHA-1:    Avoid in new designs (160-bit output)
 HMAC-SHA-256:  Current standard (256-bit output)
-HMAC-SHA-512:  For extra security (512-bit output)
+HMAC-SHA-512:  For extra margin (512-bit output)
 ```
+
+The collision attacks on MD5 and SHA-1 do **not** directly break HMAC-MD5 or HMAC-SHA-1 as MACs, because HMAC doesn't rely on collision resistance ([RFC 6151](https://www.rfc-editor.org/rfc/rfc6151) discusses this for MD5). They are deprecated for hygiene and compliance reasons: weak underlying hashes, smaller security margins, and auditors who reject them on sight.
 
 **Best practice**: Use **HMAC-SHA-256** or **HMAC-SHA-512** with keys of 128 bits or larger.
 
@@ -401,187 +406,187 @@ HMAC-SHA-512:  For extra security (512-bit output)
 
 HMAC is fundamental to modern internet security:
 
-- **TLS (Transport Layer Security)**: Every TLS connection uses HMAC to authenticate data
-- **HTTPS**: HMAC protects all web traffic
-- **APIs**: Secure API authentication uses HMAC (e.g., AWS Signature V4)
-- **Message Queues**: RabbitMQ, Kafka use HMAC for message authentication
-- **Wireless**: WPA2/WPA3 use HMAC variants
-- **Service Meshes**: Istio uses HMAC within mTLS to protect all mesh traffic
+- **TLS 1.3 (and HTTPS on top of it)**: HMAC is inside the key schedule (HKDF) and the Finished message. Records are protected by an AEAD, not HMAC.
+- **TLS 1.2 and older**: HMAC is inside the PRF, and legacy CBC cipher suites also put an HMAC in every record.
+- **APIs**: Request signing uses HMAC (e.g., AWS Signature V4, webhook signatures)
+- **Tokens**: JWTs signed with `HS256` are HMAC-SHA256
+- **Kafka**: SCRAM authentication and delegation tokens use HMAC to authenticate *clients*. Individual messages are not MAC'd.
+- **Wireless**: WPA2/WPA3 use HMAC-based key derivation and integrity checks
+- **Service Meshes**: Istio's mTLS uses HMAC in the TLS 1.3 key schedule and handshake, as described below
 
 ---
 
-## How HMAC is Enforced in Istio
+## Where HMAC Shows Up in Istio mTLS
 
-Now that we understand HMAC, let's see how Istio leverages it for security.
+Now that we understand HMAC, let's see where it actually appears when Istio secures traffic. The short version: **HMAC authenticates the handshake and derives the keys; an AEAD authenticates every record.**
 
 ### Istio's mTLS Architecture
 
-When Istio is deployed with mTLS enabled, every service-to-service communication is protected by **TLS**, which uses **HMAC** to guarantee both encryption and authentication.
+In sidecar mode the application never speaks TLS itself. Each app talks plaintext to its own sidecar over localhost, and the two sidecars run mTLS between them. (In ambient mode, ztunnel plays the sidecar's role for L4 traffic.)
 
 ```mermaid
 graph LR
-    A["Client Pod<br/>(e.g., frontend)"] -->|TLS Connection| B["Envoy Sidecar<br/>(Listener)"]
-    B -->|TLS Connection| C["Server Pod<br/>(e.g., backend)"]
-    C -->|Envoy Sidecar<br/>Listener| D["Backend Service"]
-    
+    A["Client app<br/>(e.g., frontend)"] -->|plaintext, localhost| B["Client Envoy<br/>sidecar"]
+    B -->|"mTLS (TLS 1.3)"| C["Server Envoy<br/>sidecar"]
+    C -->|plaintext, localhost| D["Server app<br/>(e.g., backend)"]
+
     style B fill:#4f46e5,color:#fff
     style C fill:#4f46e5,color:#fff
     style A fill:#ec4899,color:#fff
     style D fill:#10b981,color:#fff
 ```
 
-### The TLS Record with HMAC
+Envoy (BoringSSL) negotiates TLS 1.3 when both peers support it, which is the case for Envoy-to-Envoy and ztunnel connections. If TLS 1.2 is used, Istio's default mesh cipher suites are AES-GCM suites, which are also AEAD: the same record protection as TLS 1.3, with no per-record HMAC.
 
-Every TLS record sent between client and server includes an HMAC:
+### HMAC Inside the TLS 1.3 Handshake
 
-```
-TLS Record Structure:
-┌─────────────────────────┐
-│ TLS Header              │ (5 bytes: type, version, length)
-├─────────────────────────┤
-│ Encrypted Data:         │
-│  ├─ Plaintext message   │
-│  ├─ HMAC                │ ← Authenticates the plaintext
-│  └─ Padding             │
-└─────────────────────────┘
-```
+TLS 1.3 ([RFC 8446](https://www.rfc-editor.org/rfc/rfc8446)) uses HMAC in two places:
 
-### HMAC Computation in Istio/TLS
-
-When a client sends a request through mTLS:
-
-**Step 1: Client Envoy Sidecar**
-```
-1. Has plaintext message (HTTP request)
-2. Computes HMAC using the TLS session key:
-   HMAC = HMAC-SHA-256(session_key, plaintext_message)
-3. Appends HMAC to the message
-4. Encrypts everything with AES-256:
-   ciphertext = AES-256-encrypt(message || HMAC)
-5. Sends TLS record to server
-```
-
-**Step 2: Server Receives and Verifies**
-```
-1. Server Envoy Sidecar receives encrypted TLS record
-2. Decrypts using the session key:
-   plaintext = AES-256-decrypt(ciphertext)
-   Now has: message || HMAC
-3. Computes HMAC of the plaintext message:
-   HMAC_computed = HMAC-SHA-256(session_key, message)
-4. Compares:
-   Received HMAC == HMAC_computed?
-   
-   If YES:  Message is authentic and unmodified ✓
-           Process the request
-   
-   If NO:   Tampering detected ✗
-           Close TLS connection immediately
-           Log security alert
-```
-
-### The Session Key in Istio
-
-The session key used for HMAC is derived during the **TLS handshake**:
+**1. The key schedule (RFC 8446 §7.1).** Every secret in TLS 1.3 is derived with HKDF ([RFC 5869](https://www.rfc-editor.org/rfc/rfc5869)), and HKDF is HMAC:
 
 ```
-TLS Handshake (mTLS between Envoy sidecars):
-1. Client sends ClientHello
-2. Server sends ServerHello (chooses cipher suite)
-3. Both exchange certificates (mutual authentication)
-4. Both perform key exchange (Diffie-Hellman, ECDH)
-5. Both derive: session_key = KDF(shared_secret, nonces)
-   
-Result: 
-├─ Both have identical session_key (secret)
-├─ Each TLS record is authenticated with this key
-├─ The key is unique to this connection
-└─ If connection is compromised, only this session is affected
+HKDF-Extract(salt, IKM)   = HMAC-Hash(salt, IKM)
+HKDF-Expand(PRK, info, L) = HMAC-Hash(PRK, info || 0x01) || ...
+
+(EC)DHE shared secret
+   └─ HKDF-Extract → Handshake Secret
+        ├─ Derive-Secret → client/server handshake traffic secrets
+        └─ HKDF-Extract → Master Secret
+             └─ Derive-Secret → client/server application traffic secrets
+                  └─ HKDF-Expand-Label → AEAD key + IV for records
 ```
 
-Istio's istiod (control plane) provisions certificates via **cert-manager**, and Envoy proxies manage the TLS handshakes automatically.
+The hash is the one named in the cipher suite: SHA-256 for `TLS_AES_128_GCM_SHA256`, SHA-384 for `TLS_AES_256_GCM_SHA384`.
+
+**2. The Finished message (RFC 8446 §4.4.4).** Each side proves it saw the same handshake by sending:
+
+```
+finished_key = HKDF-Expand-Label(base_key, "finished", "", Hash.length)
+verify_data  = HMAC(finished_key, Transcript-Hash(all handshake messages so far))
+```
+
+If an attacker altered any handshake message (for example, to downgrade the cipher suite or swap a key share), the transcripts differ, the HMACs differ, and the handshake fails.
+
+### What Protects Each Record: the AEAD Tag
+
+After the handshake, every TLS 1.3 record is encrypted **and** authenticated by the AEAD cipher in one operation:
+
+```
+TLS 1.3 Record:
+┌──────────────────────────────┐
+│ Header (5 bytes)             │ ← used as associated data
+├──────────────────────────────┤
+│ AEAD ciphertext:             │
+│  ├─ Encrypted plaintext      │
+│  ├─ Encrypted content type   │
+│  └─ (optional padding)       │
+├──────────────────────────────┤
+│ AEAD tag (16 bytes)          │ ← GHASH (AES-GCM) or Poly1305,
+│                              │   keyed by the HKDF-derived key
+└──────────────────────────────┘
+```
+
+The sender's Envoy encrypts the record with the application traffic key and a per-record nonce, producing ciphertext plus tag. The receiver decrypts and checks the tag in the same step. If the tag doesn't match, the record is discarded and the connection is torn down. No HMAC is computed per record.
+
+> **Historical note: TLS 1.2 CBC suites.** Older cipher suites such as `AES256-SHA` did use a per-record HMAC in a *MAC-then-encrypt* layout: compute `HMAC(mac_key, seq_num || header || plaintext)`, append it, pad, then encrypt with AES-CBC. That design enabled padding-oracle and timing attacks such as Lucky 13, one of the reasons TLS 1.3 allows only AEAD ciphers. Istio's mesh mTLS does not negotiate these suites by default.
+
+### Where the Certificates Come From
+
+The certificates used in the handshake are issued by Istio itself:
+
+```
+1. istiod acts as the mesh CA: either with a self-signed root it
+   generates, or with a CA you plug in through the `cacerts` secret
+2. istio-agent (in each sidecar) or ztunnel generates a private key
+   and sends a CSR to istiod
+3. istiod verifies the workload's identity and signs a short-lived
+   certificate (24 hours by default)
+4. istio-agent hands the certificate to Envoy over SDS, and rotates
+   it automatically before it expires
+```
+
+cert-manager is only involved if you choose it: for example with [istio-csr](https://cert-manager.io/docs/usage/istio-csr/) to have cert-manager sign workload certificates, or to mint the intermediate CA you plug into `cacerts`.
 
 ---
 
 ## Real-World Scenario: Tampering Prevention in Istio
 
-Let's trace through a concrete example of how HMAC protects traffic:
+Let's trace through a concrete example of how the record protection stops tampering.
 
 ### Normal Request (Unmodified)
 
 ```
-Frontend Service (istio-ingressgateway)
+Frontend app → frontend sidecar
     ↓
-[HTTP Request with HMAC in TLS]
-GET /api/users/123
-Authorization: Bearer token123
+[TLS 1.3 record: AEAD ciphertext + tag]
+(contains GET /api/users/123, Authorization: Bearer token123)
     ↓
-Backend Service (Envoy sidecar verifies HMAC)
-    ✓ HMAC matches
-    ✓ Request processed
+Backend sidecar decrypts and verifies the AEAD tag
+    ✓ Tag valid
+    ✓ Plaintext request passed to the backend app
 ```
 
-### Attack Scenario: Compromised Proxy Attempt
+### Attack Scenario: On-Path Attacker
+
+An attacker sitting on the network between the two sidecars sees only ciphertext. They can't read `GET /api/users/123`, so they can't "rewrite it to `/api/admin/secrets`" either. The most they can do is flip bits in the ciphertext and hope:
 
 ```
-Frontend Service
+Frontend sidecar sends:
+[TLS record: ciphertext C, tag T]
     ↓
-[TLS Record 1: GET /api/users/123, HMAC: abc123...]
+Attacker flips bits in C → C'
     ↓
-Attacker intercepts and modifies:
-GET /api/admin/secrets  ← Changed!
+[TLS record: ciphertext C', tag T]
     ↓
-[TLS Record 1: GET /api/admin/secrets, HMAC: abc123...]
-    ↓
-Backend Service Envoy receives
-
-Verification:
-1. Decrypt using session_key
-   message = "GET /api/admin/secrets"
-   received_HMAC = "abc123..."
-
-2. Compute HMAC:
-   computed_HMAC = HMAC-SHA256(session_key, "GET /api/admin/secrets")
-                 = "xyz789..."
-
-3. Compare:
-   received_HMAC:  "abc123..."
-   computed_HMAC:  "xyz789..."
-   
-   ✗ MISMATCH!
-   
-4. Backend Envoy:
-   └─ Immediately closes TLS connection
-   └─ Logs security alert
-   └─ Request is REJECTED
+Backend sidecar:
+1. AEAD-decrypt(key, nonce, header, C', T)
+2. Tag check fails (T was computed over C, not C')
+3. BoringSSL sends a bad_record_mac alert and closes the connection
 ```
 
-The attacker cannot compute a valid HMAC because they don't have the session key.
+What you actually observe is not a "security alert" but a broken connection: the client sees a reset or a 503, and the server sidecar's TLS error counters go up (Envoy's per-listener `ssl.connection_error` stat). With the transport failure reason in the access log (`%DOWNSTREAM_TRANSPORT_FAILURE_REASON%`) you can see why.
 
-### Why This Works
+The attacker cannot produce a valid tag because they don't have the traffic keys, and those keys were derived (via HMAC-based HKDF) from a handshake whose integrity was confirmed by the HMAC in the Finished message.
 
-1. **Session key is derived from TLS handshake**: Only the client and server know it
-2. **Handshake uses mutual authentication**: Both sides prove identity with certificates
-3. **HMAC authenticates every byte**: Changing even one bit breaks the HMAC
-4. **Verification is automatic**: Envoy rejects the connection if HMAC fails
-5. **No exceptions**: HMAC verification is mandatory, no way to bypass it
+**Out of scope: a compromised endpoint.** If the attacker controls one of the sidecars, or the pod it runs in, they hold the session keys and see plaintext. No MAC or AEAD protects against that. That threat is handled by workload isolation, short certificate lifetimes, and authorization policy, not by record protection.
+
+### Why This Works, and When It Doesn't
+
+1. **Keys come from an authenticated handshake**: Both sides prove identity with certificates, and the HMAC in each Finished message confirms that neither side's view of the handshake was altered
+2. **The AEAD tag covers every record**: Changing even one bit of ciphertext or header makes the tag check fail
+3. **Verification is automatic**: The proxy drops the connection on a bad tag
+4. **Only where mTLS is actually used**: This protection applies only to connections that are really mTLS. Istio's default `PeerAuthentication` mode is `PERMISSIVE`, which also accepts plaintext. Ports excluded from traffic capture, and workloads without a sidecar or ambient enrollment, get no protection at all.
+
+To make mTLS mandatory, set `STRICT` mode, mesh-wide in the root namespace or per namespace:
+
+```yaml
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: istio-system   # root namespace = mesh-wide
+spec:
+  mtls:
+    mode: STRICT
+```
 
 ---
 
 ## Key Takeaways
 
 - **HMAC is a fingerprint**: It proves a message came from a known party and wasn't modified
-- **Two hash operations**: Using ipad and opad padding prevents length-extension and key-recovery attacks
+- **Two hash operations**: Using ipad and opad padding prevents length-extension attacks and underpins HMAC's security proof
 - **Symmetric key required**: Both sender and receiver must share the same secret key
 - **One-way verification**: You can verify HMAC but can't forge it without the key
-- **Istio uses HMAC in TLS**: Every mTLS record includes HMAC for authentication
-- **Automatic enforcement**: Envoy proxies verify HMAC on every message; tampering is immediately detected
+- **Istio's mTLS uses HMAC in the handshake**: TLS 1.3 derives every key with HKDF (HMAC) and authenticates the handshake with an HMAC in the Finished message
+- **Records are protected by an AEAD**: AES-GCM or ChaCha20-Poly1305 tags, not a per-record HMAC, detect tampering on every record
+- **Enforcement depends on STRICT mTLS**: In `PERMISSIVE` mode, or for traffic that bypasses the proxy, nothing is authenticated
 
 In **Part 2/2** of this series, we'll explore advanced HMAC scenarios in Istio:
-- How HMAC protects against specific attack types
-- Debugging HMAC failures in Istio
-- Performance implications of HMAC in high-traffic environments
-- Best practices for key rotation and session security
+- Which cipher suites Istio negotiates, and where HMAC does and doesn't appear in each
+- Debugging TLS handshake and certificate failures in Istio
+- What actually drives the cost of mTLS
+- Certificate rotation and session resumption
 
 ---
 

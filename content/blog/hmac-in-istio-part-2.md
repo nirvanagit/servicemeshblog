@@ -1,685 +1,441 @@
 ---
-title: "HMAC in Istio: Series 2/2 - Advanced Scenarios, Debugging, and Performance"
+title: "HMAC in Istio: Series 2/2 - Cipher Suites, Debugging, and Performance"
 date: 2026-04-11
 draft: false
 tags: ["hmac", "cryptography", "mtls", "security", "tls", "debugging", "performance"]
 categories: ["security"]
 author: "Service Mesh Blog"
-description: "Series 2/2 of our HMAC series: Explore advanced HMAC scenarios in Istio, debugging HMAC failures, performance optimization, and key rotation best practices."
+description: "Series 2/2 of our HMAC series: which cipher suites Istio negotiates and where HMAC really appears, how to pin TLS versions, how to debug handshake and certificate failures, what drives mTLS cost, and how certificate rotation works."
 ShowToc: true
 TocOpen: false
 ---
 
-## Advanced HMAC Scenarios in Istio
+## Where We Left Off
 
-Now that you understand HMAC fundamentals and how Istio uses it in mTLS, let's explore more complex scenarios you'll encounter in production.
+[Part 1](/blog/hmac-in-istio-part-1/) showed that in Istio's mTLS, HMAC lives in the **handshake**: TLS 1.3 derives every key with HKDF (which is HMAC) and authenticates the handshake transcript with an HMAC in the Finished message. Each **record** is protected by an AEAD tag (AES-GCM or ChaCha20-Poly1305), not by a per-record HMAC.
 
-### 1. Cipher Suites and HMAC Algorithms
+This part turns that into operations: which cipher suites you actually get, how to pin the TLS version, what a failing handshake really looks like, how to debug certificate problems, and what drives the cost of mTLS.
 
-Different TLS cipher suites use different HMAC algorithms. When Istio negotiates a connection, both sides agree on which cipher suite to use.
+---
 
-**Common TLS 1.2 Cipher Suites:**
+## 1. Cipher Suites: Where HMAC Is (and Isn't)
+
+The hash at the end of a cipher suite name is easy to misread as "the HMAC". For modern suites it isn't.
+
+**TLS 1.2 AEAD suites** (what Istio uses when TLS 1.2 is negotiated):
 
 ```
 ECDHE-RSA-AES256-GCM-SHA384
-├─ ECDHE: Elliptic Curve Diffie-Hellman for key exchange
-├─ RSA: Certificate authentication
-├─ AES256-GCM: AES-256 encryption with Galois Counter Mode
-└─ SHA384: HMAC uses SHA-384 (48-byte output)
-
-ECDHE-RSA-AES128-GCM-SHA256
-├─ ECDHE: Key exchange
-├─ RSA: Authentication
-├─ AES128-GCM: AES-128 encryption
-└─ SHA256: HMAC uses SHA-256 (32-byte output)
-
-AES256-SHA
-└─ HMAC-SHA1 (deprecated, don't use)
+├─ ECDHE: ephemeral elliptic-curve Diffie-Hellman key exchange
+├─ RSA: certificate signature algorithm
+├─ AES256-GCM: AEAD record protection (encryption + GHASH tag)
+└─ SHA384: hash for the TLS 1.2 PRF (key derivation, Finished)
+           NOT a per-record HMAC
 ```
 
-**TLS 1.3 Changes:**
-
-TLS 1.3 uses **AEAD** (Authenticated Encryption with Associated Data) ciphers instead of separate encryption + HMAC:
+**TLS 1.2 CBC suites** (legacy, not used by Istio's mesh mTLS by default):
 
 ```
+AES256-SHA   (or ECDHE-RSA-AES256-SHA)
+├─ AES256 in CBC mode for encryption
+└─ HMAC-SHA1 on every record, MAC-then-encrypt
+   This is the only place a per-record HMAC exists.
+```
+
+**TLS 1.3 suites** ([RFC 8446 §B.4](https://www.rfc-editor.org/rfc/rfc8446#appendix-B.4)):
+
+```
+TLS_AES_128_GCM_SHA256
 TLS_AES_256_GCM_SHA384
-├─ AES-256-GCM handles both encryption and authentication
-├─ HMAC-SHA384 used for key derivation, not per-record
-└─ More efficient: one operation instead of two
-
 TLS_CHACHA20_POLY1305_SHA256
-├─ ChaCha20 for encryption
-├─ Poly1305 for authentication (similar to HMAC)
-└─ Better performance on devices without AES hardware
+├─ The cipher names the AEAD used for records
+└─ The hash is used by HKDF (key schedule) and the Finished HMAC
 ```
 
-**How Istio Handles This:**
+So **record protection with AES-GCM costs the same in TLS 1.2 and TLS 1.3**. TLS 1.3 isn't faster per byte because "it drops HMAC": TLS 1.2 GCM suites never had a per-record HMAC. What TLS 1.3 actually improves:
 
-Istio's PeerAuthentication policy controls which TLS versions and cipher suites are allowed:
+- **One round trip for a full handshake** instead of two
+- **Encrypted handshake**: certificates (and so workload SPIFFE IDs) are no longer visible on the wire
+- **A small, AEAD-only cipher set** with forward-secret key exchange always on
+- **A simpler, HKDF-based key schedule** with a cleaner security analysis
+
+Inside a mesh, Envoy and ztunnel negotiate TLS 1.3 with each other whenever both sides support it, which in a current mesh is always.
+
+### Checking What Was Negotiated
+
+`istioctl authn tls-check` was removed years ago (around Istio 1.6) and isn't in any supported release. Use these instead:
+
+```bash
+# Is mTLS in effect for this pod, and under which policy?
+istioctl x describe pod <pod> -n <namespace>
+
+# Which certificate is the proxy using, and is it valid?
+istioctl proxy-config secret <pod> -n <namespace>
+```
+
+For the negotiated **version and cipher**, look at Envoy's TLS statistics. Every TLS listener and cluster counts handshakes by version, cipher and curve (see Envoy's [TLS statistics](https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/stats#tls-statistics)). The admin `/stats` endpoint shows all of them:
+
+```bash
+kubectl exec -n <namespace> <pod> -c istio-proxy -- \
+  pilot-agent request GET stats | grep -E 'ssl\.(versions|ciphers|curves)\.'
+
+# Example lines (names vary with listener/cluster):
+# listener.0.0.0.0_15006.ssl.versions.TLSv1.3: 42
+# listener.0.0.0.0_15006.ssl.ciphers.TLS_AES_128_GCM_SHA256: 42
+```
+
+### Pinning the Minimum TLS Version
+
+`PeerAuthentication` controls only the mTLS **mode** (`STRICT`, `PERMISSIVE`, `DISABLE`). It has no fields for TLS version, cipher suites or session resumption. To require TLS 1.3 for mesh mTLS, set it in [MeshConfig](https://istio.io/latest/docs/reference/config/istio.mesh.v1alpha1/):
 
 ```yaml
-apiVersion: security.istio.io/v1beta1
+# IstioOperator / Helm values excerpt
+meshConfig:
+  meshMTLS:
+    minProtocolVersion: TLSV1_3
+```
+
+And to require mTLS at all, in a given namespace:
+
+```bash
+kubectl apply -n <namespace> -f - <<'YAML'
+apiVersion: security.istio.io/v1
 kind: PeerAuthentication
 metadata:
   name: default
-  namespace: istio-system
-spec:
-  mtls:
-    mode: STRICT  # Require mTLS for all traffic
-  # Envoy automatically selects strong cipher suites
-  # Default: TLS 1.2+ with AES-GCM or ChaCha20-Poly1305
-```
-
-Istio's defaults are secure, but you can inspect which cipher suite was negotiated:
-
-```bash
-# Check negotiated cipher suite in Envoy
-istioctl authn tls-check <pod>
-
-# Output shows:
-# TLS Version: 1.3
-# Cipher Suite: TLS_AES_256_GCM_SHA384
-```
-
-### 2. TLS 1.3 vs TLS 1.2: HMAC Differences
-
-The role of HMAC changes significantly between TLS versions.
-
-**TLS 1.2 (Traditional):**
-
-```
-Per-record HMAC:
-┌──────────────────────┐
-│ Plaintext message    │
-├──────────────────────┤
-│ HMAC-SHA256(key, m)  │ ← Authenticates every record
-├──────────────────────┤
-│ Random padding       │
-└──────────────────────┘
-        ↓ (encrypt all)
-┌──────────────────────┐
-│ Ciphertext (all 3)   │
-└──────────────────────┘
-
-Two operations: HMAC + Encryption = slower
-```
-
-**TLS 1.3 (Modern AEAD):**
-
-```
-Authenticated Encryption:
-┌──────────────────────┐
-│ Plaintext message    │ ← Both encrypted AND
-├──────────────────────┤   authenticated in one
-│ Authentication tag   │   operation (AES-GCM)
-└──────────────────────┘
-        ↓ (AEAD handles both)
-┌──────────────────────┐
-│ Ciphertext + Tag     │
-└──────────────────────┘
-
-One operation: AES-GCM with built-in auth = faster
-
-HMAC-SHA384 still used for:
-- Key derivation (PRK)
-- Master secret computation
-- But NOT for per-record authentication
-```
-
-**Performance Impact:**
-
-TLS 1.3 is faster because:
-- One cryptographic operation per record instead of two
-- Modern AEAD modes are optimized in hardware
-- Result: ~10-20% throughput improvement in mTLS
-
-**Checking TLS Version:**
-
-```bash
-# Force TLS 1.3 minimum
-kubectl patch peerauth default -p '{"spec":{"mtls":{"mode":"STRICT"}}}'
-
-# Verify in Envoy stats
-istioctl dashboard envoy <pod> | grep tls_version
-```
-
-### 3. Session Resumption and HMAC
-
-When a TLS session resumes (instead of doing a full handshake), the HMAC mechanism changes.
-
-**Full Handshake:**
-
-```
-Client ──────────────────────────────────────── Server
-   │   ClientHello (random1)                      │
-   │─────────────────────────────────────────────>│
-   │                                              │
-   │   ServerHello (random2)                      │
-   │   + Certificate + ServerKeyExchange         │
-   │<─────────────────────────────────────────────│
-   │                                              │
-   │ Derives: session_key = PRF(                  │
-   │   master_secret,                             │
-   │   "label", random1, random2)                │
-   │                                              │
-   │ Both have identical session_key              │
-   │ All records now use HMAC with this key       │
-```
-
-**Session Resumption (Abbreviated Handshake):**
-
-```
-New connection (same client/server):
-Client ──────────────────────────────────────── Server
-   │   ClientHello (with session_id)              │
-   │─────────────────────────────────────────────>│
-   │                                              │
-   │   ServerHello (reuses session_id)            │
-   │   [Handshake complete! Skip expensive stuff] │
-   │<─────────────────────────────────────────────│
-   │                                              │
-   │ Reuses: same session_key from before         │
-   │ All records immediately use HMAC with it     │
-   │                                              │
-   │ Time saved: ~100ms per connection            │
-   │ But: reusing key = less forward secrecy      │
-```
-
-**Istio and Session Resumption:**
-
-By default, Istio Envoy proxies support session resumption, which is good for performance but requires careful key management.
-
----
-
-## Debugging HMAC Failures in Istio
-
-When HMAC verification fails, the connection is immediately terminated. Understanding why is crucial for troubleshooting.
-
-### Common HMAC Failure Scenarios
-
-**Scenario 1: Expired Certificate (Most Common)**
-
-```
-Client Envoy:
-✓ Has valid certificate (exp: 2026-04-20)
-✓ Computes session_key correctly
-✓ Sends HMAC with records
-
-Server Envoy:
-✗ Certificate expired (exp: 2026-04-10)
-✗ Cannot derive same session_key
-✗ HMAC verification fails
-└─ Connection: 403 HMAC verification failed
-
-Error in Envoy logs:
-"certificate has expired"
-"failed to verify peer"
-```
-
-**Scenario 2: Clock Skew**
-
-```
-Client: System clock = 2026-04-11 10:00:00
-Server: System clock = 2026-04-11 09:55:00 (5 minutes behind)
-
-Certificate validity check:
-- Client sees: Certificate is valid (within nbf/exp window)
-- Server sees: Certificate is NOT YET valid (issued in future)
-
-HMAC fails because:
-- Even though both compute HMAC, Envoy rejects connection
-- due to cert validation before HMAC check
-
-Error: "certificate not yet valid"
-
-Fix: Sync system clocks with NTP
-```
-
-**Scenario 3: Mismatched Cipher Suites**
-
-```
-Client negotiates: TLS_AES_256_GCM_SHA384
-Server negotiates: TLS_AES_128_GCM_SHA256
-
-During handshake, they should agree on same suite.
-If they don't (rare bug), HMAC key derivation differs:
-
-Client: session_key = KDF(..., SHA384)
-Server: session_key = KDF(..., SHA256)
-
-Result: Different keys → HMAC mismatch → connection dies
-```
-
-### Debugging Tools
-
-**1. Envoy Statistics**
-
-```bash
-# Get Envoy stats for a pod
-kubectl exec -it <pod> -c istio-proxy -- \
-  curl localhost:15000/stats/prometheus | grep tls
-
-# Look for:
-ssl.handshake_success        # Successful handshakes
-ssl.handshake_failure        # Failed handshakes
-ssl.session_reused           # Resumed sessions
-ssl.cipher_rsa_4096          # Cipher suites in use
-```
-
-**2. Envoy Admin Interface**
-
-```bash
-# Access Envoy debug interface
-kubectl port-forward <pod> 15000:15000
-
-# Then visit:
-curl http://localhost:15000/certs
-
-# Shows:
-# Certificate chain
-# Subject
-# Issuer
-# Valid dates (nbf, exp)
-# Current time
-```
-
-**3. Istio CLI**
-
-```bash
-# Check TLS configuration
-istioctl authn tls-check <pod> -n <namespace>
-
-# Output:
-# Host: <service>
-# Port: 8080
-# AuthenticationPolicy: STRICT
-# DestinationRule: N/A
-# TLS Mode: STRICT
-# Status: OK (mTLS configured)
-
-# For failures:
-# Status: FAILED
-# Issue: Certificate validation failed
-```
-
-**4. Envoy Logs with Debug Level**
-
-```bash
-# Set Envoy log level to debug
-kubectl exec -it <pod> -c istio-proxy -- \
-  curl -X POST localhost:15000/logging?level=debug
-
-# Tail logs
-kubectl logs <pod> -c istio-proxy -f
-
-# Look for lines:
-# "handshake: ...HMAC verification failed"
-# "certificate expired"
-# "verify peer: ..."
-```
-
-**5. tcpdump (Last Resort)**
-
-```bash
-# Capture TLS handshake
-kubectl exec -it <pod> -- tcpdump -i eth0 'tcp port 443' -w /tmp/capture.pcap
-
-# Analyze with Wireshark
-# Look for:
-# - Certificate exchange in ServerCertificate message
-# - Cipher suite in ServerHello
-# - Whether ChangeCipherSpec is sent
-```
-
-### Real-World Debugging Example
-
-```
-Symptom: All requests between service-a and service-b failing
-Error: 503 Service Unavailable
-
-Step 1: Check if mTLS is enabled
-$ istioctl authn tls-check service-b
-Status: FAILED - Certificate validation failed
-
-Step 2: Check certificates
-$ kubectl exec -it service-b-pod -c istio-proxy -- curl localhost:15000/certs
-Certificate valid_from: 2026-04-01
-Certificate valid_until: 2026-04-08  ← EXPIRED!
-
-Step 3: Check cert rotation
-$ kubectl logs -n istio-system istiod-*** | grep "cert rotation"
-No recent cert rotation logs
-
-Step 4: Restart cert-manager
-$ kubectl rollout restart deployment/cert-manager -n cert-manager
-
-Step 5: Verify
-$ istioctl authn tls-check service-b
-Status: OK - mTLS working
-
-Root cause: Certificate rotation failed silently
-Solution: Monitor certificate expiry with Prometheus alerts
-```
-
----
-
-## Performance Implications of HMAC in Istio
-
-HMAC adds cryptographic overhead to every packet. Understanding this impact helps optimize your mesh.
-
-### HMAC Overhead
-
-**Per-Record Cost:**
-
-```
-Message: 1,000 bytes
-
-TLS 1.2 with AES-256-GCM-SHA256:
-├─ HMAC-SHA256: ~50 microseconds (32-byte hash)
-├─ AES-256 encryption: ~100 microseconds
-├─ Total per record: ~150 microseconds
-└─ For 10,000 RPS: 1.5 seconds CPU per second
-
-TLS 1.3 with AES-256-GCM:
-├─ AES-GCM (encryption + auth in one): ~60 microseconds
-├─ No separate HMAC operation
-└─ For 10,000 RPS: 0.6 seconds CPU per second
-
-Savings: ~60% with TLS 1.3
-```
-
-**Real-World Benchmarks (Envoy on 4-core machine):**
-
-```
-Plaintext (no mTLS):
-├─ Throughput: 100,000 RPS
-├─ Latency P99: 5ms
-└─ CPU: 10% utilization
-
-mTLS with TLS 1.2:
-├─ Throughput: 60,000 RPS (40% reduction)
-├─ Latency P99: 15ms (3x increase)
-└─ CPU: 70% utilization
-
-mTLS with TLS 1.3:
-├─ Throughput: 80,000 RPS (only 20% reduction)
-├─ Latency P99: 8ms (minimal increase)
-└─ CPU: 40% utilization
-
-Lesson: Upgrade to TLS 1.3 when possible
-```
-
-### Hardware Acceleration
-
-Modern CPUs have AES-NI instructions that dramatically speed up HMAC:
-
-```
-Software HMAC-SHA256:
-├─ Latency: 5 microseconds per operation
-└─ 10,000 ops/ms = 10K messages/ms
-
-AES-NI accelerated HMAC-SHA256:
-├─ Latency: 0.5 microseconds per operation
-└─ 100,000 ops/ms = 100K messages/ms
-└─ 10x speedup!
-
-Check if available:
-$ grep aes /proc/cpuinfo
-flags: ... aes ...  ← AES-NI present
-
-Envoy automatically uses it if available
-No configuration needed
-```
-
-### Cipher Suite Selection Impact
-
-```
-Throughput comparison on 1Gbps network (125 MB/s):
-
-TLS_AES_128_GCM_SHA256 (128-bit encryption):
-├─ Throughput: 110 MB/s (88% of line rate)
-├─ CPU overhead: 15%
-└─ Latency P99: 8ms
-
-TLS_AES_256_GCM_SHA384 (256-bit encryption):
-├─ Throughput: 100 MB/s (80% of line rate)
-├─ CPU overhead: 25%
-└─ Latency P99: 12ms
-
-TLS_CHACHA20_POLY1305_SHA256 (ChaCha20):
-├─ Throughput: 105 MB/s (84% of line rate)
-├─ CPU overhead: 12%
-└─ Latency P99: 7ms
-├─ Better without AES-NI
-└─ Better on low-end CPUs
-
-Recommendation:
-- High-security: AES-256-GCM-SHA384
-- Balanced: AES-128-GCM-SHA256 (or ChaCha20 on ARM)
-- Performance-critical: ChaCha20-Poly1305
-```
-
-### When HMAC Becomes a Bottleneck
-
-HMAC is typically NOT the bottleneck because modern CPUs are fast. But it can be in these scenarios:
-
-```
-Scenario 1: Very high throughput (>50K RPS per pod)
-├─ CPU becomes the limit
-├─ HMAC + encryption uses significant cycles
-└─ Solution: Upgrade to TLS 1.3 or use ChaCha20
-
-Scenario 2: Many small messages (microsecond latency)
-├─ Cryptographic overhead is proportionally larger
-├─ Example: 100-byte messages
-└─ Solution: Batch messages or reduce mTLS coverage
-
-Scenario 3: Weak CPU (embedded, ARM M1)
-├─ No AES-NI hardware
-├─ HMAC-SHA256 slower than on x86
-└─ Solution: Use ChaCha20-Poly1305 instead
-
-Scenario 4: Excessive certificate rotation
-├─ Each rotation = new session keys
-├─ Session resumption breaks
-├─ Forces full handshakes
-└─ Solution: Rotate less frequently (30 days, not daily)
-```
-
----
-
-## Key Rotation and Session Security Best Practices
-
-Managing HMAC keys securely is critical. Here's how to do it right in Istio.
-
-### Certificate Lifecycle in Istio
-
-```
-Istio's CA (Certification Authority):
-
-istiod
-├─ Root CA certificate (self-signed, 10 years)
-│  └─ Never exposed, stays in istio-system
-├─ Intermediate CA cert (signed by root, 1 year)
-│  └─ Used to sign workload certificates
-└─ Issues workload certificates (signed by intermediate, 90 days)
-   ├─ Each pod gets its own unique certificate
-   ├─ Valid for 24 hours (default)
-   └─ Auto-rotated when near expiry
-
-Automatic rotation:
-- Workload cert expiry monitored
-- New cert issued when: remaining_lifetime < 50% of cert_lifetime
-- For 24h certs: rotated when <12h left
-- Envoy reloads new cert without connection drop
-```
-
-**Checking Certificate Status:**
-
-```bash
-# View certificate on a pod
-kubectl exec -it <pod> -c istio-proxy -- \
-  openssl s_client -showcerts -connect localhost:15000
-
-# Check istiod CA
-kubectl get secret -n istio-system istio-ca-secret -o json | \
-  jq '.data."ca-cert.pem"' | base64 -d | openssl x509 -text -noout
-
-# Monitor cert rotation with Prometheus
-# Query: rate(pilot_cert_issued[5m])  # Certificate issuance rate
-# Query: histogram_quantile(0.99, pilot_cert_rotation_time)
-```
-
-### Session Key Lifetime and Forward Secrecy
-
-```
-Session Key Lifecycle:
-
-TLS Handshake:
-│
-├─ Generate: session_key = KDF(shared_secret, nonces, labels)
-│  └─ Unique to this connection
-│  └─ Both sides have identical key
-│
-├─ Use for ~30 minutes (default session timeout)
-│  └─ All HMAC operations use this key
-│  └─ If compromised, this session is exposed
-│
-├─ Session Resumption (optional)
-│  └─ Reuse session_key within 30min window
-│  └─ Faster but same key risk
-│
-└─ Session Expiry
-   └─ Key discarded
-   └─ Next connection needs fresh handshake
-   └─ New session_key generated
-   └─ Old session is now secure (forward secrecy)
-
-Forward Secrecy Benefit:
-- Even if attacker compromises current key
-- Old sessions (with expired keys) remain encrypted
-- Attacker cannot decrypt past traffic
-```
-
-### Best Practices
-
-**1. Certificate Rotation Strategy**
-
-```yaml
-apiVersion: security.istio.io/v1beta1
-kind: PeerAuthentication
-metadata:
-  name: default
-  namespace: istio-system
 spec:
   mtls:
     mode: STRICT
-  # Istio handles rotation automatically
-  # Certificate lifetime: 24 hours (default)
-  # Rotation threshold: 50% of lifetime (12 hours)
-  
-  # For production: check istiod logs
-  # Look for: "issued cert for pod"
+YAML
 ```
 
-**2. Monitor Certificate Expiry**
+---
+
+## 2. Session Resumption
+
+Resumption lets a client skip parts of a full handshake on a new connection. What it reuses is often misdescribed:
+
+- **TLS 1.2**: an abbreviated handshake reuses the **master secret** from the earlier session, but both sides send **fresh randoms** and derive **new record keys** from them. The record keys are not "the same session key". The catch is that the master secret is reused, so resumed sessions don't get fresh (EC)DHE: compromising the stored master secret, or the server's session-ticket key, exposes every connection resumed from it.
+- **TLS 1.3**: resumption uses a pre-shared key (PSK) derived from the earlier session. With the `psk_dhe_ke` mode, which is what BoringSSL uses, the resumed handshake still runs a fresh (EC)DHE exchange, so **forward secrecy is preserved**.
+
+In a mesh, what resumption saves is mostly the certificate signing and verification work, not a noticeable amount of latency: in-cluster round trips are typically well under a millisecond. And because mesh connections are long-lived and pooled, most requests don't open a new connection at all.
+
+Istio doesn't expose resumption settings through `PeerAuthentication` or `DestinationRule`, so there's no supported Istio knob to "disable" it. With TLS 1.3 and `psk_dhe_ke`, there's also little reason to.
+
+**Forward secrecy**, stated precisely: compromising a **long-term private key** (here, a workload certificate's key) does not let an attacker decrypt **past** sessions, because each session's keys came from ephemeral (EC)DHE values that were thrown away. It's a property of the key exchange, not of keys "expiring".
+
+---
+
+## 3. Debugging Handshake and Certificate Failures
+
+When mTLS fails, it almost always fails **in the handshake**: certificate validation, an identity (SAN) mismatch, or no common protocol version or group. Record-level integrity failures (a bad AEAD tag) are rare inside a cluster, because they need on-path corruption or tampering.
+
+### What a Failure Looks Like to the Client
+
+There is no "403 HMAC verification failed". When a client sidecar can't complete mTLS to an upstream:
+
+- The application gets a **503** from its sidecar.
+- The client sidecar's access log shows response flags such as **`UF`** (upstream connection failure), plus **`URX`** if retries were exhausted.
+- **`%UPSTREAM_TRANSPORT_FAILURE_REASON%`** carries the TLS error from BoringSSL, for example a string containing `CERTIFICATE_VERIFY_FAILED`.
+
+On the server side, `%DOWNSTREAM_TRANSPORT_FAILURE_REASON%` records why an inbound handshake failed. Add both fields to your access log format if they aren't there.
+
+### Scenario 1: Expired Certificate
+
+An expired certificate fails **certificate validation during the handshake**. The peer that validates it aborts with a `certificate_expired` alert, and BoringSSL reports `CERTIFICATE_VERIFY_FAILED`. The handshake never reaches key derivation, so there's no "mismatched session key" and no MAC failure.
+
+In Istio, workload certificates are short-lived (**24 hours by default**) and rotated automatically by **istio-agent** (or ztunnel), which sends a CSR to istiod and pushes the new certificate to Envoy over SDS. So an expired workload certificate almost always means **rotation stopped**: the agent can't reach istiod on port 15012, istiod's CA is unhealthy, or the CSR is being rejected.
+
+### Scenario 2: Clock Skew
+
+Certificate validity is checked against the local clock. If a node's clock is behind, a freshly issued certificate can look **not yet valid**, and the handshake fails with a certificate validation error. Fix the clocks (see Best Practices below).
+
+### Scenario 3: Identity Mismatch
+
+The certificate is valid, but its SPIFFE identity isn't the one the client expects, for example after a ServiceAccount rename, or with the wrong `subjectAltNames` in a DestinationRule. Envoy counts these under `ssl.fail_verify_san`. `istioctl x describe pod` and the DestinationRule's TLS settings are the place to look.
+
+### Debugging Tools
+
+**1. Envoy TLS statistics.** The useful counters (per listener and per cluster) from Envoy's [TLS statistics](https://www.envoyproxy.io/docs/envoy/latest/configuration/listeners/stats#tls-statistics):
+
+| Stat | Meaning |
+|---|---|
+| `ssl.handshake` | Successful handshakes |
+| `ssl.connection_error` | TLS connection errors, not including failed certificate verifications |
+| `ssl.fail_verify_error` | Certificate verification failed (expired, untrusted CA, ...) |
+| `ssl.fail_verify_san` | Certificate valid but SAN didn't match |
+| `ssl.no_certificate` | Peer sent no certificate |
+| `ssl.session_reused` | Resumed sessions |
+| `ssl.versions.<version>`, `ssl.ciphers.<cipher>`, `ssl.curves.<curve>` | What was negotiated |
 
 ```bash
-# Prometheus alert
+kubectl exec -n <namespace> <pod> -c istio-proxy -- \
+  pilot-agent request GET stats | grep -E 'ssl\.(handshake|connection_error|fail_verify|no_certificate|session_reused)'
+```
+
+The admin `/stats` endpoint shows everything. The **Prometheus** endpoint that Istio scrapes includes only a default subset of Envoy stats, so per-listener and per-cluster `ssl.*` stats may not reach Prometheus until you add them with `proxyStatsMatcher`:
+
+```yaml
+# Pod annotation (or meshConfig.defaultConfig for the whole mesh)
+metadata:
+  annotations:
+    proxy.istio.io/config: |
+      proxyStatsMatcher:
+        inclusionRegexps:
+        - ".*ssl.*"
+```
+
+Check the resulting Prometheus names on your version before writing alerts:
+
+```bash
+kubectl exec -n <namespace> <pod> -c istio-proxy -- \
+  pilot-agent request GET stats/prometheus | grep ssl_
+```
+
+**2. The workload certificate.** `istioctl` shows the certificate Envoy received over SDS, with its validity window:
+
+```bash
+istioctl proxy-config secret <pod> -n <namespace>
+# Columns include STATUS, VALID CERT, NOT AFTER and NOT BEFORE
+
+# Decode the full chain
+istioctl proxy-config secret <pod> -n <namespace> -o json \
+  | jq -r '[.dynamicActiveSecrets[] | select(.name == "default")][0].secret.tlsCertificate.certificateChain.inlineBytes' \
+  | base64 --decode \
+  | openssl x509 -noout -subject -issuer -dates -ext subjectAltName
+```
+
+**3. istio-agent and istiod logs.** Certificate requests and rotation are logged by the agent running in the `istio-proxy` container, and by istiod:
+
+```bash
+kubectl logs -n <namespace> <pod> -c istio-proxy | grep -iE 'cert|csr|sds'
+kubectl logs -n istio-system deploy/istiod | grep -iE 'csr|cert'
+```
+
+**4. Envoy debug logging for the TLS path.** Raise only the relevant loggers, and turn them back down afterwards:
+
+```bash
+istioctl proxy-config log <pod> -n <namespace> --level connection:debug,conn_handler:debug
+# ... reproduce, read `kubectl logs <pod> -c istio-proxy` ...
+istioctl proxy-config log <pod> -n <namespace> --level connection:warning,conn_handler:warning
+```
+
+**5. Packet capture (last resort).** Application containers usually don't contain tcpdump and lack the capabilities to capture. Use an ephemeral debug container instead, and capture the **application port** (sidecar-to-sidecar mTLS runs on the destination service's port, not 443). The full procedure, including cleanup, is in [Post-Quantum mTLS in Istio](/blog/post-quantum-mtls-istio/#inside-the-mesh-sidecar-mode). In short:
+
+```bash
+kubectl debug -n <namespace> <pod> --image=nicolaka/netshoot \
+  --profile=netadmin --container=pcap -- sleep 3600
+
+kubectl exec -n <namespace> <pod> -c pcap -- \
+  timeout 60 tcpdump -i eth0 -s 0 -U -w - 'tcp port <app-port>' > mtls.pcap
+```
+
+Know what you'll see in TLS 1.3: the ClientHello and ServerHello (version, cipher, key-share group) are in the clear, but **the certificates are encrypted**. A `ChangeCipherSpec` record may appear, but in TLS 1.3 it exists only for middlebox compatibility and means nothing. To inspect certificates, use `istioctl proxy-config secret` instead.
+
+### Real-World Debugging Example
+
+An illustrative incident, using the tools above:
+
+```
+Symptom: requests from service-a to service-b fail with 503
+
+Step 1: Read the client sidecar's access log
+$ kubectl logs <service-a-pod> -c istio-proxy | tail
+... 503 UF,URX ... upstream_transport_failure_reason: "...CERTIFICATE_VERIFY_FAILED..."
+→ The handshake to service-b failed certificate validation.
+
+Step 2: Check service-b's certificate
+$ istioctl proxy-config secret <service-b-pod> -n <ns>
+→ NOT AFTER is in the past. The certificate expired and was not rotated.
+
+Step 3: Why didn't istio-agent rotate it?
+$ kubectl logs <service-b-pod> -c istio-proxy | grep -iE 'csr|cert'
+→ Repeated CSR failures: connection to istiod:15012 timing out.
+
+Step 4: Check the path to istiod and istiod's CA health
+- A NetworkPolicy recently applied to service-b's namespace blocks egress
+  to istiod on 15012.
+- istiod is healthy: citadel_server_success_cert_issuance_count is
+  increasing for other workloads.
+
+Fix: allow egress to istiod:15012, then confirm a fresh certificate:
+$ istioctl proxy-config secret <service-b-pod> -n <ns>
+```
+
+Note what's *not* in the runbook: cert-manager. In a default install, istiod is the CA, and workload certificates never touch cert-manager. (cert-manager is only involved if you deployed [istio-csr](https://cert-manager.io/docs/usage/istio-csr/), or use it to issue the intermediate CA you plug into istiod.)
+
+---
+
+## 4. What Actually Drives the Cost of mTLS
+
+This section used to quote benchmark numbers. They had no reproducible source, so they're gone. Here's what you can rely on instead, and how to measure your own.
+
+### Where the CPU Goes
+
+- **Handshakes**: asymmetric operations (certificate signature, ECDHE) dominate the per-connection cost. That cost is paid per **connection**, not per request, and mesh connections are pooled and long-lived.
+- **Record protection**: AES-GCM or ChaCha20-Poly1305 per byte. On modern server CPUs this is cheap compared with the HTTP parsing and proxying Envoy already does.
+- **The proxy itself**: an extra hop through two proxies costs far more than the crypto. Istio's own [performance and scalability page](https://istio.io/latest/docs/ops/deployment/performance-and-scalability/) is the reference for sidecar and ambient overhead, with its methodology.
+
+### Hardware Acceleration, Correctly
+
+- **AES-NI** (x86) accelerates **AES**, which makes AES-GCM fast. It does **not** accelerate HMAC-SHA256.
+- **SHA-256** is accelerated by the x86 **SHA extensions** (`sha_ni`) and by the **ARMv8 SHA2 instructions**.
+- **ARMv8 cores, including AWS Graviton and Apple M-series**, have both the AES and SHA crypto extensions.
+- **ChaCha20-Poly1305** is designed to be fast in software. It helps on CPUs **without** AES acceleration. On CPUs with AES-NI or ARMv8 AES, AES-GCM is usually as fast or faster.
+
+Check what a node has:
+
+```bash
+# x86
+grep -o -w -E 'aes|sha_ni' /proc/cpuinfo | sort -u
+# ARM (look for aes, sha2, pmull)
+grep -m1 Features /proc/cpuinfo
+```
+
+BoringSSL picks the right implementation automatically; there's nothing to configure in Istio.
+
+### Measure It Yourself
+
+If mTLS overhead matters for a workload, measure it in your environment:
+
+- Use a load generator such as [fortio](https://github.com/fortio/fortio) (which Istio's own benchmarks use) or [Nighthawk](https://github.com/envoyproxy/nighthawk).
+- Compare plaintext, sidecar mTLS and ambient on the **same** nodes, Istio version and request size.
+- Run once **with connection reuse** (the normal mesh case) and once with a **new connection per request** (to isolate handshake cost).
+- Record the hardware, Istio/Envoy version, concurrency and payload size alongside the results, so they can be reproduced.
+
+---
+
+## 5. Certificate Lifecycle and Rotation
+
+### The Default Hierarchy
+
+```
+istiod (default install, self-signed CA)
+├─ Root CA certificate + key, generated by istiod
+│  ├─ Stored in the istio-ca-secret Secret in istio-system
+│  ├─ The root KEY is what must be protected
+│  └─ The root CERTIFICATE is public: it's distributed to every
+│     namespace as the istio-ca-root-cert ConfigMap so workloads
+│     can verify peers
+└─ Workload certificates, signed DIRECTLY by the root (no intermediate)
+   ├─ One per workload, carrying its SPIFFE identity
+   ├─ 24-hour lifetime by default
+   └─ Rotated by istio-agent / ztunnel before expiry
+```
+
+For production, most teams **plug in their own CA**: an offline root and a per-cluster intermediate, loaded into istiod via the [`cacerts` secret](https://istio.io/latest/docs/tasks/security/cert-management/plugin-ca-cert/). That's where an intermediate enters the picture.
+
+Workload certificate lifetime is not configured on `PeerAuthentication`. The requested lifetime is the istio-agent setting `SECRET_TTL` (set through `proxyMetadata`, mesh-wide in `meshConfig.defaultConfig` or per pod via the `proxy.istio.io/config` annotation), and istiod caps it at its configured maximum workload certificate TTL.
+
+Rotation doesn't drop connections: new certificates apply to **new** handshakes, and established connections keep running.
+
+### Monitor the CA and Handshakes
+
+istiod exports CA metrics you can alert on:
+
+| Metric | Use |
+|---|---|
+| `citadel_server_root_cert_expiry_timestamp` | When the root certificate expires (Unix time) |
+| `citadel_server_cert_chain_expiry_timestamp` | When istiod's signing chain expires |
+| `citadel_server_success_cert_issuance_count` | Successful workload certificate issuances |
+| `citadel_server_csr_count` | CSRs received |
+
+Confirm the exact exported names (some exporters add a `_total` suffix to counters) on istiod's monitoring port before relying on them:
+
+```bash
+kubectl port-forward -n istio-system deploy/istiod 15014:15014 &
+curl -s localhost:15014/metrics | grep citadel_server
+```
+
+Example Prometheus rules:
+
+```yaml
 groups:
 - name: istio-security
   rules:
-  - alert: IstiodCertificateExpiring
-    expr: |
-      histogram_quantile(0.99, 
-        rate(pilot_cert_lifetime_seconds_total[5m])) < 3600
+  - alert: IstioRootCertExpiringSoon
+    expr: (citadel_server_root_cert_expiry_timestamp - time()) < 30 * 24 * 3600
     for: 1h
     annotations:
-      summary: "Istio certificates expiring within 1 hour"
-      
-  - alert: EnvoyMTLSFailure
-    expr: |
-      rate(envoy_ssl_handshake_failure[5m]) > 0.1
-    for: 5m
+      summary: "Istio root certificate expires in less than 30 days"
+
+  - alert: IstioCertChainExpiringSoon
+    expr: (citadel_server_cert_chain_expiry_timestamp - time()) < 30 * 24 * 3600
+    for: 1h
     annotations:
-      summary: "High TLS handshake failures"
+      summary: "istiod's signing certificate chain expires in less than 30 days"
+
+  - alert: IstioCertIssuanceStalled
+    # CSRs are arriving but none succeed
+    expr: |
+      sum(rate(citadel_server_csr_count[15m])) > 0
+      and sum(rate(citadel_server_success_cert_issuance_count[15m])) == 0
+    for: 15m
+    annotations:
+      summary: "istiod is receiving CSRs but issuing no certificates"
 ```
 
-**3. Secure Session Resumption**
+For handshake failures, alert on the Envoy `ssl.connection_error` and `ssl.fail_verify_*` counters, once you've exposed them with `proxyStatsMatcher` and confirmed their Prometheus names on your version (see Debugging Tools above). Without that step, an alert on them will never fire.
 
-```bash
-# Session resumption is enabled by default
-# For extra security, disable it:
+### Test Rotation in a Non-Production Cluster
 
-kubectl patch peerauth default -n istio-system \
-  -p '{"spec":{"mtls":{"mode":"STRICT"}}}'
+There are no per-namespace `istio.default` secrets to delete: since Istio moved to SDS, workload certificates live only in memory in istio-agent and Envoy. To exercise rotation, shorten the certificate lifetime for a test workload and watch it rotate:
 
-# This forces full handshake each time (more secure, less performant)
-# Trade-off: ~100ms per connection for better forward secrecy
+```yaml
+# Test workload's pod template
+metadata:
+  annotations:
+    proxy.istio.io/config: |
+      proxyMetadata:
+        SECRET_TTL: "1h"
 ```
 
-**4. Key Rotation Testing**
-
 ```bash
-# Simulate certificate expiry (test only!)
-kubectl delete secret -n default istio.default default \
-  # Istio will auto-issue new cert
+# Watch the serial number and NOT AFTER change over time
+watch -n 60 "istioctl proxy-config secret <pod> -n <namespace>"
 
-# Verify connection survives rotation
+# In parallel, confirm traffic keeps flowing
 while true; do
-  curl -s http://service-b:8080/health | grep -q "ok"
-  echo "$(date): Connection OK"
-  sleep 1
+  kubectl exec -n <namespace> <client-pod> -c <app-container> -- \
+    curl -s -o /dev/null -w '%{http_code}\n' http://service-b:8080/health
+  sleep 5
 done
-# Watch: connections should not drop during rotation
 ```
 
-**5. Clock Synchronization**
+### Clock Synchronization
+
+Certificate validation depends on node clocks. Check them on the **nodes**, not through `kubectl top` (which reports resource usage, not time):
 
 ```bash
-# Critical: all nodes must have synchronized clocks
-
-# Check NTP status
-timedatectl
-# Output should show: System clock synchronized: yes
-
-# If not synchronized:
-sudo systemctl restart chrony  # or ntpd
-
-# For Kubernetes nodes:
-kubectl top nodes  # Shows clock info
+# On a node (or via a node debug pod: kubectl debug node/<node> -it --image=ubuntu,
+# then run these under chroot /host)
+timedatectl          # "System clock synchronized: yes"
+chronyc tracking     # offset from the reference clock, if chrony is used
 ```
+
+Managed node images usually run chrony against the cloud provider's time service. Alert on node clock offset with your node exporter (for example `node_timex_offset_seconds`) rather than discovering skew from failed handshakes.
 
 ---
 
 ## Summary: Part 2 Key Takeaways
 
-- **Cipher Suites Matter**: TLS 1.3 with AEAD is 60% faster than TLS 1.2 with HMAC
-- **Session Resumption**: Saves handshake time but requires careful key management
-- **Debugging**: Use Envoy stats, certificates endpoint, and Istio CLI to diagnose HMAC failures
-- **Common Failure**: Expired certificates (not the HMAC itself)
-- **Performance**: HMAC adds 15-25% CPU overhead; often not the bottleneck
-- **Hardware Helps**: AES-NI instruction set provides 10x speedup
-- **Forward Secrecy**: Session key expires after connection, protecting old traffic
-- **Automation**: Istio auto-rotates certificates; monitor it
-- **Best Practice**: Enable TLS 1.3, monitor cert expiry, sync clocks
+- **Per-record HMAC exists only in legacy CBC suites.** TLS 1.2 GCM suites and all TLS 1.3 suites protect records with an AEAD; the hash in the suite name drives key derivation and the Finished MAC.
+- **TLS 1.3's gains are the handshake**: 1-RTT, encrypted certificates, a smaller AEAD-only cipher set. Not cheaper record protection.
+- **Pin the version in MeshConfig** (`meshMTLS.minProtocolVersion`); `PeerAuthentication` only sets the mTLS mode.
+- **Failures are handshake failures**: expired or not-yet-valid certificates, SAN mismatches. They show up as 503 `UF` with a transport failure reason, not as "HMAC errors".
+- **Debug with current tools**: `istioctl x describe pod`, `istioctl proxy-config secret`, Envoy `ssl.*` stats, istio-agent and istiod logs.
+- **istiod is the CA by default**: workload certificates are 24h, issued over CSR and delivered via SDS. Monitor `citadel_server_*` metrics.
+- **AES-NI speeds up AES-GCM, not HMAC**; ARMv8 has AES and SHA extensions; ChaCha20 helps only without AES hardware.
+- **Measure overhead yourself**, with a documented, reproducible setup.
 
 ---
 
 ## What's Next
 
-Mastering HMAC in Istio requires understanding:
 - [Part 1/2: HMAC Fundamentals and Istio mTLS](/blog/hmac-in-istio-part-1/)
-- This Series 2/2: Advanced scenarios and operations
+- This Series 2/2: Operations, debugging and performance
 
 For deeper dives:
-- *[Istio Observability: Golden Signals for Security Policies](/blog/istio-observability-control-plane/)* - Monitor cert rotation metrics
+- *[Istio Observability: Golden Signals for Security Policies](/blog/istio-observability-control-plane/)* - Monitor control plane and CA metrics
 - *[mTLS Debugging Guide](/blog/mtls-debugging-guide/)* - Troubleshoot connection issues
-- *[Building a Custom ext_authz Server for Istio](/blog/istio-ext-authz-guide/)* - Combine HMAC with custom authorization
-
----
-
-*Related posts:*
-- *[HMAC in Istio: Part 1 - Understanding HMAC and mTLS](/blog/hmac-in-istio-part-1/)*
-- *[Istio Observability: Control Plane Metrics](/blog/istio-observability-control-plane/)*
-- *[mTLS Debugging Guide](/blog/mtls-debugging-guide/)*
+- *[Post-Quantum mTLS in Istio](/blog/post-quantum-mtls-istio/)* - Key exchange, handshake captures and enforcement
