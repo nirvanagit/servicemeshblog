@@ -17,13 +17,19 @@ Most guides to Envoy's `config_dump` list each section in isolation. That's usef
 By the end, you'll have a clear mental model: **packet arrives → listener catches it → filter chain matches → route selects a cluster → cluster resolves endpoints → secrets secure the connection → request reaches the upstream pod.**
 
 ```bash
-# Grab the full config dump from a sidecar
+# Grab the full config dump from a sidecar.
+# pilot-agent proxies the request to Envoy's admin port, so this works even in
+# distroless proxy images that don't ship curl.
 kubectl exec deploy/my-app -c istio-proxy -- \
-  curl -s localhost:15000/config_dump | jq . > dump.json
+  pilot-agent request GET config_dump | jq . > dump.json
 
-# Include endpoints (not in the default dump)
+# Include endpoints (not in the default dump). Quote the path: in zsh (the
+# default macOS shell) an unquoted `?` is a glob and fails with "no matches found".
 kubectl exec deploy/my-app -c istio-proxy -- \
-  curl -s localhost:15000/config_dump?include_eds | jq . > dump-with-eds.json
+  pilot-agent request GET 'config_dump?include_eds' | jq . > dump-with-eds.json
+
+# Or let istioctl do it for you
+istioctl proxy-config all deploy/my-app -o json > dump.json
 ```
 
 ---
@@ -54,7 +60,7 @@ Before any packet flows, Envoy needs to know who it is and where to get its conf
       "NAMESPACE": "default",
       "SERVICE_ACCOUNT": "frontend",
       "LABELS": { "app": "frontend", "version": "v1" },
-      "ISTIO_VERSION": "1.24.0",
+      "ISTIO_VERSION": "1.32.1",
       "INTERCEPTION_MODE": "REDIRECT"
     }
   },
@@ -68,13 +74,16 @@ Before any packet flows, Envoy needs to know who it is and where to get its conf
   },
   "static_resources": {
     "clusters": [
-      { "name": "xds-grpc", "...": "connection to istiod" },
+      { "name": "xds-grpc", "...": "connection to istiod (via pilot-agent)" },
+      { "name": "sds-grpc", "...": "SDS: certificates served by pilot-agent (Step 5)" },
       { "name": "prometheus_stats", "...": "metrics" },
       { "name": "agent", "...": "pilot-agent health" }
     ]
   }
 }
 ```
+
+This is an abridged excerpt: real bootstraps carry more static clusters (for example a tracing cluster), and field names and values vary by Istio version. Note `sds-grpc`: that static cluster is where the `default` and `ROOTCA` secrets you'll see in Step 5 come from.
 
 The critical piece is `node.metadata` — this is the proxy's identity card. Istiod reads these labels and the service account to decide what config to push. If your `DestinationRule` has a workload selector, it matches against these labels.
 
@@ -437,27 +446,41 @@ Istio uses the format `direction|port|subset|FQDN`:
       "base_ejection_time": "30s",
       "max_ejection_percent": 50
     },
-    "transport_socket": {
-      "name": "envoy.transport_sockets.tls",
-      "typed_config": {
-        "common_tls_context": {
-          "tls_certificate_sds_secret_configs": [{
-            "name": "default",
-            "sds_config": { "api_config_source": { "api_type": "GRPC" } }
-          }],
-          "combined_validation_context": {
-            "default_validation_context": {
-              "match_subject_alt_names": [{
-                "exact": "spiffe://cluster.local/ns/default/sa/reviews"
-              }]
+    "transport_socket_matches": [
+      {
+        "name": "tlsMode-istio",
+        "match": { "tlsMode": "istio" },
+        "transport_socket": {
+          "name": "envoy.transport_sockets.tls",
+          "typed_config": {
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+            "common_tls_context": {
+              "alpn_protocols": ["istio-peer-exchange", "istio"],
+              "tls_certificate_sds_secret_configs": [{
+                "name": "default",
+                "sds_config": { "api_config_source": { "api_type": "GRPC", "...": "cluster sds-grpc" } }
+              }],
+              "combined_validation_context": {
+                "default_validation_context": {
+                  "match_subject_alt_names": [{
+                    "exact": "spiffe://cluster.local/ns/default/sa/reviews"
+                  }]
+                },
+                "validation_context_sds_secret_config": {
+                  "name": "ROOTCA"
+                }
+              }
             },
-            "validation_context_sds_secret_config": {
-              "name": "ROOTCA"
-            }
+            "sni": "outbound_.8080_.v2_.reviews.default.svc.cluster.local"
           }
         }
+      },
+      {
+        "name": "tlsMode-disabled",
+        "match": {},
+        "transport_socket": { "name": "envoy.transport_sockets.raw_buffer" }
       }
-    },
+    ],
     "metadata": {
       "filter_metadata": {
         "istio": {
@@ -473,18 +496,22 @@ Key things Envoy now knows about this upstream:
 
 - **`type: EDS`** — endpoints come dynamically from istiod (next step)
 - **`lb_policy: ROUND_ROBIN`** — how to pick among endpoints
-- **`circuit_breakers`** — if more than 100 connections are open, new ones are rejected
+- **`circuit_breakers`** — at 100 open connections Envoy stops opening new ones and increments `upstream_cx_overflow`; requests then wait in the pending queue. When more than 1,024 requests are pending, Envoy rejects the overflow with a local 503 (response flag `UO`) and increments `upstream_rq_pending_overflow`. `max_retries: 3` limits concurrent retries to this cluster, and it's there because the DestinationRule below sets `maxRetries: 3`. Without it, Istio sets this threshold (and the other unset thresholds) to effectively unlimited (`4294967295`).
 - **`outlier_detection`** — if an endpoint returns 5 consecutive 5xx errors, eject it for 30s
-- **`transport_socket`** — use mTLS; validate that the upstream's cert has the SPIFFE ID `spiffe://cluster.local/ns/default/sa/reviews`
+- **`transport_socket_matches`** — this is Istio's **auto mTLS** at work. Because the DestinationRule sets no `tls` block, istiod emits two candidate sockets, and Envoy picks one *per endpoint* based on the endpoint's `tlsMode` metadata (the `envoy.transport_socket_match` key in each EDS endpoint's metadata, see Step 4, set from the `security.istio.io/tlsMode` label that sidecar injection adds). Endpoints with `tlsMode: istio` (they have a sidecar) get the mTLS socket, which validates that the upstream cert carries the SPIFFE ID `spiffe://cluster.local/ns/default/sa/reviews`. Everything else gets plaintext (`raw_buffer`). If you set `trafficPolicy.tls` explicitly in the DestinationRule, you'll see a single `transport_socket` instead. So don't grep for `transport_socket` alone and conclude mTLS is off.
 - **`metadata.filter_metadata.istio.config`** — breadcrumb back to the `DestinationRule` that created this config
+
+> Like every JSON sample in this post, this is an abridged excerpt. Exact fields (for example, which SAN matcher field is used, or extra `common_lb_config` and `typed_extension_protocol_options` blocks) vary across Istio and Envoy versions, so compare against your own dump.
 
 ### Istio resources that control clusters
 
 | Istio Resource | What it controls in the cluster |
 |---------------|-------------------------------|
-| `DestinationRule` | Subsets, load balancing policy, circuit breakers, outlier detection, connection pool settings, TLS mode |
-| `PeerAuthentication` | Whether the `transport_socket` uses mTLS. In `STRICT` mode, the cluster always has a TLS transport socket. |
+| `DestinationRule` | Subsets, load balancing policy, circuit breakers, outlier detection, connection pool settings, and client TLS mode (`trafficPolicy.tls`). An explicit `tls` block replaces auto mTLS. |
+| Auto mTLS (`MeshConfig.enableAutoMtls`, on by default) | When the DestinationRule sets no `tls`, istiod emits the `tlsMode-istio` / `tlsMode-disabled` transport socket matches shown above. The choice depends on whether each destination endpoint has a sidecar, not on PeerAuthentication.¹ |
 | `MeshConfig` | `outboundTrafficPolicy` controls whether `PassthroughCluster` or `BlackHoleCluster` is used for unknown destinations. `connectTimeout` sets the default. |
+
+¹ PeerAuthentication is *server-side* (inbound) policy. The frontend's outbound cluster for `reviews` looks the same whether `reviews` runs PERMISSIVE or STRICT. The only link to outbound clusters is that istiod checks the destination's PeerAuthentication so it doesn't send mTLS to a workload or port set to `DISABLE`.
 
 **Example — The DestinationRule that created our subsets and circuit breakers:**
 
@@ -504,6 +531,7 @@ spec:
         h2UpgradePolicy: DEFAULT
         http1MaxPendingRequests: 1024
         http2MaxRequests: 1024
+        maxRetries: 3
     outlierDetection:
       consecutive5xxErrors: 5
       interval: 10s
@@ -543,7 +571,12 @@ spec:
       interval: 10s
 ```
 
-This changes the `lb_policy` in the cluster config and adds locality-weighted endpoint assignments in EDS.
+This does **not** change `lb_policy`. The cluster keeps its configured policy (ROUND_ROBIN here, or the default). What changes:
+
+- **Cluster:** istiod adds `common_lb_config.locality_weighted_lb_config`.
+- **EDS:** istiod assigns a `priority` to each locality group in the endpoint assignment, relative to the client proxy's own locality. Same-zone endpoints get priority 0, and failover localities (here `us-west-2`) get higher numbers, so Envoy only uses them when the lower-priority endpoints are unhealthy.
+
+Failover only kicks in when `outlierDetection` is set, because that's how Envoy learns endpoints are unhealthy. The example sets it correctly.
 
 ---
 
@@ -556,7 +589,8 @@ The cluster says `type: EDS`, so Envoy looks up the endpoints for `outbound|8080
 > **Note:** Endpoints are not included in the default `config_dump`. You need `?include_eds`:
 >
 > ```bash
-> curl -s localhost:15000/config_dump?include_eds | jq .
+> kubectl exec deploy/frontend -c istio-proxy -- \
+>   pilot-agent request GET 'config_dump?include_eds' | jq .
 > ```
 
 ### The endpoint assignment
@@ -583,6 +617,9 @@ The cluster says `type: EDS`, so Envoy looks up the endpoints for `outbound|8080
           "health_status": "HEALTHY",
           "metadata": {
             "filter_metadata": {
+              "envoy.transport_socket_match": {
+                "tlsMode": "istio"
+              },
               "istio": {
                 "workload": "reviews;default;reviews-v2-6c5d8f7b9-abc12;v2"
               }
@@ -618,7 +655,7 @@ Endpoints come from Kubernetes, not from Istio resources directly:
 |--------|-----------------|
 | `Kubernetes Service` + `Endpoints`/`EndpointSlice` | The set of pod IPs. Istiod watches these and pushes them via EDS. |
 | `DestinationRule` subsets | Filter endpoints by label. The v2 subset only includes pods with `version: v2`. |
-| `DestinationRule` outlier detection | Marks endpoints as `UNHEALTHY` at runtime when error thresholds are exceeded. |
+| `DestinationRule` outlier detection | Ejects endpoints at runtime when error thresholds are exceeded. Ejection is runtime state and **does not change `health_status` in `config_dump`**. It shows up only in the `/clusters` admin endpoint (`health_flags::/failed_outlier_check`) and in the `OUTLIER CHECK` column of `istioctl proxy-config endpoints`. |
 | `WorkloadEntry` / `ServiceEntry` | For VMs or external services not in Kubernetes. These create synthetic endpoints. |
 
 **Example — Adding an external VM as an endpoint:**
@@ -650,7 +687,7 @@ This creates a cluster with a statically-defined endpoint at `192.168.1.50:8080`
 
 **Config dump section:** `SecretsConfigDump`
 
-Before sending the request, Envoy needs to establish a TLS connection to the upstream pod. The cluster's `transport_socket` told Envoy to use mTLS with the `default` certificate and validate the peer against `ROOTCA`.
+Before sending the request, Envoy needs to establish a TLS connection to the upstream pod. The endpoint we picked has `tlsMode: istio` metadata, so the cluster's `tlsMode-istio` transport socket match told Envoy to use mTLS with the `default` certificate and validate the peer against `ROOTCA`.
 
 ### The secrets
 
@@ -689,29 +726,29 @@ The handshake flow:
 1. **Frontend's Envoy** presents its `default` cert to the upstream
 2. **Reviews' Envoy** validates it against its own `ROOTCA`
 3. **Reviews' Envoy** presents its `default` cert back
-4. **Frontend's Envoy** validates it against `ROOTCA` **and** checks that the SAN matches `spiffe://cluster.local/ns/default/sa/reviews` (as specified in the cluster's `match_subject_alt_names`)
+4. **Frontend's Envoy** validates it against `ROOTCA` **and** checks that the SAN matches `spiffe://cluster.local/ns/default/sa/reviews` (as specified by the SAN matcher in the cluster's TLS context)
 
 ### Inspecting certificates
 
 ```bash
-# Decode the workload certificate
-kubectl exec deploy/frontend -c istio-proxy -- \
-  curl -s localhost:15000/config_dump?resource=dynamic_active_secrets | \
-  jq -r '.configs[0].dynamic_active_secrets[0].secret.tls_certificate.certificate_chain.inline_bytes' | \
-  base64 -d | openssl x509 -text -noout
+# Decode the workload certificate. Select the secret by name: the order of
+# `default` and `ROOTCA` in the output isn't guaranteed.
+istioctl proxy-config secret deploy/frontend -o json | \
+  jq -r '.dynamicActiveSecrets[] | select(.name=="default") | .secret.tlsCertificate.certificateChain.inlineBytes' | \
+  base64 -d | openssl x509 -noout -text
 ```
 
 Check these fields:
 - **Subject Alternative Name**: `URI:spiffe://cluster.local/ns/default/sa/frontend`
-- **Not After**: Certificates rotate every 24 hours by default
+- **Not After**: Workload certificates are valid for 24 hours by default. pilot-agent rotates them at about 50% of their lifetime (`SECRET_GRACE_PERIOD_RATIO`, default 0.5), so you'll typically see a cert that's at most ~12 hours old
 - **Issuer**: Should match your Istio CA
 
 ### Istio resources that control secrets
 
 | Istio Resource | What it controls |
 |---------------|-----------------|
-| `PeerAuthentication` | Whether mTLS is required, permissive, or disabled. Controls whether the `transport_socket` appears on clusters and listener filter chains. |
-| `DestinationRule` `trafficPolicy.tls.mode` | Client-side TLS mode for a specific destination: `ISTIO_MUTUAL`, `MUTUAL`, `SIMPLE`, `DISABLE`. |
+| `PeerAuthentication` | Server side (inbound) only: whether this workload's inbound filter chains require mTLS, accept both, or accept plaintext. It doesn't decide outbound cluster TLS (see footnote ¹ in Step 3). |
+| Auto mTLS + `DestinationRule` `trafficPolicy.tls.mode` | Client side (outbound): auto mTLS picks mTLS per endpoint when no `tls` is set, and an explicit mode (`ISTIO_MUTUAL`, `MUTUAL`, `SIMPLE`, `DISABLE`) overrides it for a specific destination. |
 | `RequestAuthentication` | JWT validation — adds a JWT filter to the listener's HTTP filter chain (not in secrets, but related to auth). |
 | `MeshConfig` | CA address, cert lifetime, trust domain. |
 
@@ -769,7 +806,7 @@ At this point, the packet has traversed the entire Envoy pipeline:
 │    │         Controlled by: Sidecar, EnvoyFilter                    │
 │    ▼                                                                │
 │  LISTENER: 0.0.0.0_8080 → filter chain match                       │
-│    │         Controlled by: Sidecar, EnvoyFilter, PeerAuthentication│
+│    │         Controlled by: Sidecar, EnvoyFilter                    │
 │    ▼                                                                │
 │  ROUTE: "8080" → virtual host "reviews:8080" → weighted_clusters   │
 │    │         Controlled by: VirtualService                          │
@@ -781,7 +818,7 @@ At this point, the packet has traversed the entire Envoy pipeline:
 │    │         Controlled by: K8s Service/Endpoints, DestinationRule  │
 │    ▼                                                                │
 │  SECRETS: mTLS with "default" cert, validated against "ROOTCA"      │
-│    │         Controlled by: PeerAuthentication, DestinationRule     │
+│    │         Controlled by: auto mTLS, DestinationRule (tls)        │
 │    ▼                                                                │
 │  TCP connection to 10.244.1.47:8080 with TLS                       │
 └─────────────────────────────────────────────────────────────────────┘
@@ -798,9 +835,11 @@ At this point, the packet has traversed the entire Envoy pipeline:
 │    ▼                                                                │
 │  ROUTE: inbound|8080 → cluster inbound|8080||                      │
 │    ▼                                                                │
-│  App receives request on localhost:8080                             │
+│  App receives request on its pod IP: 10.244.1.47:8080               │
 └─────────────────────────────────────────────────────────────────────┘
 ```
+
+Since Istio 1.10, the inbound cluster forwards to the pod IP (`<podIP>:8080`), not to `localhost:8080`. An app that binds only to `127.0.0.1` is therefore unreachable through the sidecar.
 
 ---
 
@@ -820,7 +859,7 @@ Here's the full reference of every Istio resource and exactly which config dump 
 | **DestinationRule** | Clusters | Subsets, load balancing, circuit breakers, outlier detection, connection pools, client TLS mode |
 | **DestinationRule** | Endpoints | Subset label filtering determines which endpoints appear in each subset cluster |
 | **PeerAuthentication** | Listeners (inbound) | Whether inbound filter chains accept TLS, plaintext, or both |
-| **PeerAuthentication** | Clusters + Secrets | Whether outbound clusters use mTLS transport sockets |
+| **DestinationRule** (`trafficPolicy.tls`) + auto mTLS | Clusters + Secrets | Whether outbound clusters use mTLS transport sockets (PeerAuthentication only matters here when the destination is set to `DISABLE`) |
 | **AuthorizationPolicy** | Listeners (inbound) | Adds RBAC filter to inbound HTTP filter chain. Allows/denies requests based on source identity, paths, methods |
 | **RequestAuthentication** | Listeners (inbound) | Adds JWT authn filter to inbound HTTP filter chain |
 | **Sidecar** | Listeners + Clusters | Scopes which outbound listeners/clusters exist. Reduces config size. |
@@ -841,15 +880,17 @@ Here's the full reference of every Istio resource and exactly which config dump 
 | 404 not found | Routes | Does a virtual host match the `Host` header? Does a route match the path? |
 | Connection refused | Listeners → Endpoints | Is there a listener on that port? Is the pod IP in the endpoint list? |
 | Traffic not splitting | Routes → Clusters | Are `weighted_clusters` present? Do the subset clusters exist (requires DestinationRule)? |
-| mTLS handshake failure | Secrets → Clusters | Check cert expiry, ROOTCA match, and `match_subject_alt_names` on the cluster. |
+| mTLS handshake failure | Secrets → Clusters | Check cert expiry, ROOTCA match, and the SAN matcher in the cluster's `transport_socket_matches` (or `transport_socket`). |
 | Request rejected (RBAC) | Listeners (inbound) | Check the `envoy.filters.http.rbac` filter config. Look for `AuthorizationPolicy` deny rules. |
-| Circuit breaker tripping | Clusters | Compare `circuit_breakers.thresholds` against live stats at `/clusters`. |
+| Circuit breaker tripping | Clusters | Compare `circuit_breakers.thresholds` against live stats at `/clusters` and the `upstream_cx_overflow` / `upstream_rq_pending_overflow` counters. Look for `UO` in access logs. |
 | Wrong retry/timeout | Routes | Check `retry_policy` and `timeout` on the matched route. |
 | Config not updating | Any | Compare `version_info` across sections. If stale, check istiod connectivity (`xds-grpc` cluster in bootstrap). |
 
 ---
 
 ## Useful Admin Endpoints Beyond config_dump
+
+These run from inside the `istio-proxy` container. If the image has no `curl` (distroless), use `pilot-agent request GET <path>` or `pilot-agent request POST <path>` instead.
 
 ```bash
 # Live cluster stats (connections, success/error counts, health)
@@ -858,7 +899,7 @@ curl localhost:15000/clusters
 # Listener state
 curl localhost:15000/listeners
 
-# Proxy sync status
+# Envoy version, state (LIVE, DRAINING, ...), uptime and command-line options
 curl localhost:15000/server_info
 
 # Prometheus metrics
@@ -866,7 +907,9 @@ curl localhost:15000/stats/prometheus
 
 # Toggle debug logging for a specific component
 curl -X POST "localhost:15000/logging?connection=debug"
-curl -X POST "localhost:15000/logging?http=debug"
+curl -X POST "localhost:15000/logging?http=debug"   # very loud on a busy proxy
+# ...and revert when you're done
+curl -X POST "localhost:15000/logging?level=info"
 
 # Check what istiod pushed (proxy-status equivalent)
 istioctl proxy-status
@@ -968,9 +1011,10 @@ istioctl proxy-config endpoints deploy/frontend \
 # Show all endpoints with their health status
 istioctl proxy-config endpoints deploy/frontend --port 8080
 
-# Find unhealthy endpoints
+# Find unhealthy or outlier-ejected endpoints. The JSON is a list of clusters,
+# each with nested hostStatuses.
 istioctl proxy-config endpoints deploy/frontend -o json | \
-  jq '.[] | select(.healthStatus != "HEALTHY")'
+  jq '.[] | .hostStatuses[] | select(.healthStatus.edsHealthStatus != "HEALTHY" or .healthStatus.failedOutlierCheck == true)'
 ```
 
 Example output:
@@ -981,7 +1025,7 @@ ENDPOINT           STATUS      OUTLIER CHECK  CLUSTER
 10.244.1.12:8080   UNHEALTHY   FAILED         outbound|8080|v1|reviews.default.svc.cluster.local
 ```
 
-The `OUTLIER CHECK` column shows whether the endpoint has been ejected by outlier detection — a direct reflection of the `outlier_detection` settings in the cluster config.
+The `OUTLIER CHECK` column shows whether the endpoint has been ejected by outlier detection, which is the runtime effect of the `outlier_detection` settings in the cluster config. This view comes from Envoy's `/clusters` endpoint. Ejections never show up in `config_dump`.
 
 ### Inspect secrets (SDS)
 
@@ -1018,9 +1062,10 @@ diff <(istioctl proxy-config clusters deploy/frontend -o json) \
 istioctl proxy-status
 
 # Example output:
-# NAME                          CDS    LDS    EDS    RDS    ECDS   ISTIOD                    VERSION
-# frontend-7b9f4d5c6-x2k9l     SYNCED SYNCED SYNCED SYNCED        istiod-6f8d9c7b8-m4k2l    1.24.0
-# reviews-v2-6c5d8f7b9-abc12   SYNCED SYNCED SYNCED SYNCED        istiod-6f8d9c7b8-m4k2l    1.24.0
+# (columns vary slightly between istioctl versions)
+# NAME                                 CDS    LDS    EDS    RDS    ECDS   ISTIOD                    VERSION
+# frontend-7b9f4d5c6-x2k9l.default     SYNCED SYNCED SYNCED SYNCED        istiod-6f8d9c7b8-m4k2l    1.32.1
+# reviews-v2-6c5d8f7b9-abc12.default   SYNCED SYNCED SYNCED SYNCED        istiod-6f8d9c7b8-m4k2l    1.32.1
 ```
 
 If any column shows `STALE` instead of `SYNCED`, the proxy isn't receiving config updates. Check the `xds-grpc` cluster in bootstrap and look for connectivity issues to istiod.
@@ -1037,31 +1082,41 @@ istioctl analyze -n default
 # Analyze before applying (dry-run a YAML file)
 istioctl analyze my-virtualservice.yaml
 
-# Example output:
-# Warning [IST0101] (VirtualService reviews-routing.default)
-#   Referenced host not found: "reviews" in namespace "default"
-# Warning [IST0108] (DestinationRule reviews-dr.default)
-#   This DestinationRule is not used. No matching VirtualService found.
-# Info [IST0102] (Namespace default)
-#   The namespace is not enabled for Istio injection.
+# Example output, if the v2 pods were missing their version label and a
+# DestinationRule pointed at a host that doesn't exist (message text abridged):
+# Warning [IST0173] (DestinationRule reviews-dr.default)
+#   DestinationRuleSubsetNotSelectPods: subset "v2" doesn't select any pods
+# Warning [IST0174] (DestinationRule old-ratings-dr.default)
+#   UnknownDestinationRuleHost: host doesn't match any service in the mesh
 ```
 
-`istioctl analyze` catches the misconfigurations that would otherwise only surface as silent config dump anomalies — missing subsets, orphaned VirtualServices, port conflicts, and more.
+Every code is listed, with its full message, in the [configuration analysis reference](https://istio.io/latest/docs/reference/config/analysis/). `istioctl analyze` catches the misconfigurations that would otherwise only surface as silent config dump anomalies — missing subsets, orphaned VirtualServices, port conflicts, and more.
 
 ### The nuclear option: full xDS debug
 
-When nothing else works, you can see exactly what istiod is computing for a specific proxy:
+Start with `istioctl proxy-status <pod>`. For a single pod it already diffs what istiod would send against what Envoy has, per xDS type, and that's usually all you need:
 
 ```bash
-# See the xDS resources istiod would push to a specific proxy
+istioctl proxy-status frontend-7b9f4d5c6-x2k9l.default
+```
+
+When nothing else works, you can fetch exactly what istiod computes for a specific proxy from its debug endpoint. The `proxyID` is the `<pod>.<namespace>` istiod uses for the connection, not the full `sidecar~IP~...` node ID. Don't assume the istiod image has `curl`. Port-forward instead:
+
+```bash
+# What Envoy actually has
 istioctl proxy-config all deploy/frontend -o json > what-envoy-has.json
 
-# Compare with what istiod thinks it should push
-kubectl exec -n istio-system deploy/istiod -- \
-  curl -s "localhost:15014/debug/config_dump?proxyID=sidecar~10.244.0.15~frontend-7b9f4d5c6-x2k9l.default~default.svc.cluster.local" \
-  > what-istiod-wants-to-push.json
+# What istiod computes for this proxy (debug endpoints are served on 15014)
+kubectl -n istio-system port-forward deploy/istiod 15014 &
+curl -s 'localhost:15014/debug/config_dump?proxyID=frontend-7b9f4d5c6-x2k9l.default' \
+  > what-istiod-computes.json
+```
 
-diff what-envoy-has.json what-istiod-wants-to-push.json
+Don't `diff` the two files directly. The wrappers differ (`version_info`, `last_updated`, `dynamic_active_*` vs other keys, and snake_case vs camelCase), so the raw diff is mostly noise. Normalize both sides first, for example down to the sorted cluster names:
+
+```bash
+diff <(jq -r '.. | .cluster? | objects | .name' what-envoy-has.json | sort -u) \
+     <(jq -r '.. | .cluster? | objects | .name' what-istiod-computes.json | sort -u)
 ```
 
 ---

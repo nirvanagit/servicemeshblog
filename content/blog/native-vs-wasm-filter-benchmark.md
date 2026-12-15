@@ -5,19 +5,24 @@ draft: false
 tags: ["envoy", "wasm", "performance", "c++", "benchmarking"]
 categories: ["operations"]
 author: "Service Mesh Blog"
-description: "We fork Envoy, build a custom native C++ filter, then build the same filter as a WASM module. Here's exactly how they compare on latency, throughput, memory, and CPU — with the full benchmark methodology."
+description: "We build the same small filter natively into Envoy and as a WASM module and compare latency, memory, and CPU, with the methodology, its known flaws, and what still needs re-running."
 ShowToc: true
 TocOpen: false
 ---
 
+> **Status (updated December 2026): read the results as provisional.** A review of this post found methodology problems that affect the numbers. The most important: the WASM filter we measured rebuilt its 100-entry lookup table on **every request**, the native filter did a pointless buffer operation, and the profiles don't match the test setup. We've fixed the published code and corrected the analysis. The tables below are still the **original measurements, taken with the old code**, and they need re-running. See [Methodology Notes and Known Limitations](#methodology-notes-and-known-limitations) for the full list.
+
 ## The Question
 
-When you need custom request processing in Envoy — header manipulation, auth checks, rate limiting, payload transformation — you have two paths:
+When you need custom request processing in Envoy — header manipulation, auth checks, rate limiting, payload transformation — the main in-process options are:
 
-1. **Native C++ filter**: Fork Envoy, write a C++ filter, compile it into the binary.
-2. **WASM filter**: Write the filter in Rust/Go/C++, compile to WebAssembly, load it at runtime.
+1. **Native C++ filter compiled into Envoy**: in-tree (a fork) or out-of-tree (for example via [envoy-filter-example](https://github.com/envoyproxy/envoy-filter-example)). Either way you own a custom Envoy build.
+2. **WASM filter**: Write the filter in Rust/Go/C++, compile to WebAssembly, load it at runtime in a sandbox.
+3. **[Dynamic modules](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/advanced/dynamic_modules)**: native shared libraries (C++, Go or Rust SDKs) that stock Envoy loads at runtime. They run at native speed with no custom build, but **without a sandbox**. The Envoy Go filter is a related option.
 
-WASM is the "right" answer for most teams — it's portable, safe, and doesn't require maintaining an Envoy fork. But how much performance do you actually give up? This post answers that question with real numbers.
+Out of process, `ext_authz` / `ext_proc` move the logic to a separate service at the cost of a network hop.
+
+This post compares options 1 and 2, the native-build path and WASM. Dynamic modules (and `ext_proc`) are the obvious additional columns for the re-run. We haven't measured them, so we make no performance claims about them here.
 
 ---
 
@@ -29,6 +34,8 @@ To make this a fair comparison, we implement the **exact same logic** in both ap
 2. Look up the tenant in a local map (simulating a lightweight auth/routing decision)
 3. Add a response header `x-tenant-tier` with the result
 4. If the tenant is unknown, return 403
+
+> **Code vs. measurements:** the code below is the *corrected* version. Both implementations now add `x-tenant-tier` to the **response**, as the spec says, and the WASM filter builds its map once. The implementations we actually measured differed in three ways. Both added the header to the *request*. The native filter also called `addDecodedData` with an empty buffer, which did nothing useful but cost time. The WASM filter rebuilt its `HashMap` on every request. The first difference affects both sides equally. The second inflates the native numbers slightly. The third inflates the WASM numbers by an unknown amount.
 
 This is representative of the kind of lightweight request processing that teams commonly build as custom filters.
 
@@ -42,7 +49,7 @@ This is representative of the kind of lightweight request processing that teams 
 # Clone Envoy
 git clone https://github.com/envoyproxy/envoy.git
 cd envoy
-git checkout v1.32.0  # pin to a release
+git checkout v1.32.0  # the release we measured; use a current release for a re-run
 
 # Create the filter directory
 mkdir -p source/extensions/filters/http/tenant_check
@@ -63,14 +70,20 @@ namespace Extensions {
 namespace HttpFilters {
 namespace TenantCheck {
 
-class TenantCheckFilter : public Http::PassThroughDecoderFilter {
+// PassThroughFilter = decoder + encoder, so we can set a response header.
+class TenantCheckFilter : public Http::PassThroughFilter {
 public:
   TenantCheckFilter();
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
-                                           bool end_stream) override;
+                                          bool end_stream) override;
+  Http::FilterHeadersStatus encodeHeaders(Http::ResponseHeaderMap& headers,
+                                          bool end_stream) override;
 
 private:
   static const absl::flat_hash_map<std::string, std::string>& tenantTiers();
+
+  // Points into the static map, so it stays valid for the filter's lifetime.
+  const std::string* tier_{nullptr};
 };
 
 } // namespace TenantCheck
@@ -127,12 +140,16 @@ TenantCheckFilter::decodeHeaders(Http::RequestHeaderMap& headers,
     return Http::FilterHeadersStatus::StopIteration;
   }
 
-  // Add tier to response headers via encode callback
-  decoder_callbacks_->addDecodedData(
-      *std::make_unique<Buffer::OwnedImpl>(), false);
+  // Remember the tier; encodeHeaders adds it to the response.
+  tier_ = &it->second;
+  return Http::FilterHeadersStatus::Continue;
+}
 
-  headers.addCopy(Http::LowerCaseString("x-tenant-tier"), it->second);
-
+Http::FilterHeadersStatus
+TenantCheckFilter::encodeHeaders(Http::ResponseHeaderMap& headers, bool) {
+  if (tier_ != nullptr) {
+    headers.addCopy(Http::LowerCaseString("x-tenant-tier"), *tier_);
+  }
   return Http::FilterHeadersStatus::Continue;
 }
 
@@ -144,10 +161,9 @@ TenantCheckFilter::decodeHeaders(Http::RequestHeaderMap& headers,
 
 ### Building the Custom Envoy
 
-```bash
-# Register the filter in Envoy's build system
-# Add to source/extensions/extensions_build_config.bzl
+The filter class alone isn't enough to build or configure it. You also need a config proto, a factory class that registers the filter under a name (so it can be referenced from `http_filters` in the Envoy config), and a Bazel `BUILD` file, plus an entry in `source/extensions/extensions_build_config.bzl`. We don't reproduce those here. Envoy's existing HTTP filters under `source/extensions/filters/http/` show the pattern. **This omission is one reason the native side of this benchmark can't be reproduced from the post alone** (see [Reproducing These Benchmarks](#reproducing-these-benchmarks)).
 
+```bash
 # Build (this takes 30-90 minutes on a modern machine)
 bazel build -c opt //source/exe:envoy-static
 
@@ -196,19 +212,22 @@ strip = "debuginfo"
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 proxy_wasm::main! {{
+    // This closure runs for EVERY HTTP context, i.e. every request,
+    // so it must stay cheap. It only allocates a small struct.
     proxy_wasm::set_http_context(|_, _| -> Box<dyn HttpContext> {
-        Box::new(TenantCheckFilter::new())
+        Box::new(TenantCheckFilter { tier: None })
     });
 }}
 
-struct TenantCheckFilter {
-    tenant_tiers: HashMap<&'static str, &'static str>,
-}
-
-impl TenantCheckFilter {
-    fn new() -> Self {
+// Built once per VM (once per worker thread), like the native filter's
+// function-local static. The measured version built this map inside the
+// per-request closure above. That was 100 inserts on every request.
+fn tenant_tiers() -> &'static HashMap<&'static str, &'static str> {
+    static TIERS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    TIERS.get_or_init(|| {
         let mut tiers = HashMap::new();
         tiers.insert("tenant-001", "enterprise");
         tiers.insert("tenant-002", "professional");
@@ -217,8 +236,12 @@ impl TenantCheckFilter {
         tiers.insert("tenant-005", "professional");
         // ... 95 more entries
         tiers.insert("tenant-100", "starter");
-        TenantCheckFilter { tenant_tiers: tiers }
-    }
+        tiers
+    })
+}
+
+struct TenantCheckFilter {
+    tier: Option<&'static str>,
 }
 
 impl Context for TenantCheckFilter {}
@@ -233,9 +256,10 @@ impl HttpContext for TenantCheckFilter {
             }
         };
 
-        match self.tenant_tiers.get(tenant_id.as_str()) {
+        match tenant_tiers().get(tenant_id.as_str()) {
             Some(tier) => {
-                self.add_http_request_header("x-tenant-tier", tier);
+                // Remember the tier; it's added to the response below.
+                self.tier = Some(*tier);
                 Action::Continue
             }
             None => {
@@ -243,6 +267,13 @@ impl HttpContext for TenantCheckFilter {
                 Action::Pause
             }
         }
+    }
+
+    fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
+        if let Some(tier) = self.tier {
+            self.add_http_response_header("x-tenant-tier", tier);
+        }
+        Action::Continue
     }
 }
 ```
@@ -294,8 +325,9 @@ http_filters:
 
 - **Machine**: AWS c6i.2xlarge (8 vCPUs, 16 GB RAM, Intel Ice Lake)
 - **OS**: Ubuntu 22.04, kernel 6.5
-- **Envoy**: v1.32.0
-- **Load generator**: `wrk2` (constant-rate load generator, avoids coordinated omission)
+- **Envoy**: v1.32.0 (dated by now; a re-run should use a current release)
+- **proxy-wasm Rust SDK**: 0.2.2
+- **Load generator**: `wrk2` (constant-rate, open-loop load generator that corrects for coordinated omission). Note that the wrk2 build produces a binary named `wrk`. The commands below call it `wrk2` for clarity, so alias it or adjust.
 - **Upstream**: Simple Go HTTP server returning 200 with a 128-byte JSON body
 
 ### Topology
@@ -304,7 +336,7 @@ http_filters:
 wrk2 → Envoy (with filter) → upstream Go server
 ```
 
-All three processes on the same machine to eliminate network variance. Envoy runs with 2 worker threads.
+All three processes ran on the same 8-vCPU machine to eliminate network variance. Envoy ran with 2 worker threads (`--concurrency 2`), and each configuration was a separate Envoy listening on its own port (10000-10002). **What we did not record:** whether the three Envoys ran at the same time or one at a time, and whether CPU pinning (`taskset`/cpusets) was applied. Because the load generator, Envoy and the upstream share one box, CPU contention between them can distort the results, especially at the higher rates.
 
 ### Test Configurations
 
@@ -318,7 +350,7 @@ We test three configurations:
 
 - **Warm-up**: 30 seconds at target rate
 - **Test duration**: 120 seconds per run
-- **Runs**: 5 runs per configuration, results averaged
+- **Runs**: 5 runs per configuration. The tables report the **mean of the per-run percentile values**. That isn't statistically valid for percentiles (the HDR histograms should be merged, or the median and range reported), and we didn't record the run-to-run spread, so the tables have no error bars.
 - **Request rates**: 1K, 5K, 10K, 20K, 50K RPS
 - **Connections**: 64 persistent connections
 - **Headers**: Each request includes `x-tenant-id: tenant-042`
@@ -346,6 +378,8 @@ wrk2 -t4 -c64 -d120s -R10000 --latency \
 
 ## Results
 
+> **These are the original measurements, taken with the earlier code** (per-request `HashMap` rebuild in WASM, empty-buffer call in native, request-header variant on both sides). Treat them as provisional until they're re-run with the corrected code and the methodology fixes listed [below](#methodology-notes-and-known-limitations).
+
 ### Latency (microseconds) at 10K RPS
 
 | Percentile | Baseline | Native Filter | WASM Filter | WASM Overhead vs Native |
@@ -354,6 +388,17 @@ wrk2 -t4 -c64 -d120s -R10000 --latency \
 | p90       | 189      | 198          | 234         | +18.2%                 |
 | p99       | 312      | 328          | 402         | +22.6%                 |
 | p99.9     | 587      | 612          | 798         | +30.4%                 |
+
+The percentage column compares **total proxy latency** (WASM vs native), not the cost of the filter itself. It's more useful to subtract the baseline and look at what each filter **adds**:
+
+| Percentile | Native filter adds | WASM filter adds | WASM − Native |
+|-----------|-------------------|------------------|---------------|
+| p50       | 6 µs              | 25 µs            | 19 µs         |
+| p90       | 9 µs              | 45 µs            | 36 µs         |
+| p99       | 16 µs             | 90 µs            | 74 µs         |
+| p99.9     | 25 µs             | 211 µs           | 186 µs        |
+
+Measured this way, the WASM filter cost roughly **4x the native filter at p50 and more in the tail**. Some unknown part of that gap is the per-request map rebuild, not the sandbox.
 
 ### Latency at Different Request Rates (p99, microseconds)
 
@@ -365,13 +410,11 @@ wrk2 -t4 -c64 -d120s -R10000 --latency \
 | 20K   | 478      | 501    | 634   | +26.5%                 |
 | 50K   | 1,245    | 1,312  | 1,789 | +36.4%                 |
 
+In absolute terms, the WASM − native gap at p99 grows from 36 µs at 1K RPS to 74 µs at 10K and 477 µs at 50K. At 50K RPS, all three configurations already exceed 1 ms p99, so the system is saturating (on a shared 8-vCPU box with 2 Envoy workers), and those numbers mostly measure queuing.
+
 ### Throughput (Maximum Sustained RPS Before Saturation)
 
-| Configuration | Max RPS (p99 < 1ms) | Max RPS (p99 < 5ms) |
-|--------------|--------------------|--------------------|
-| Baseline     | 52,400             | 78,200             |
-| Native       | 49,800             | 74,100             |
-| WASM         | 38,600             | 58,900             |
+**Withdrawn.** The original post had a table of "maximum RPS with p99 < 1 ms / < 5 ms" per configuration. Its baseline figure (52,400 RPS at p99 < 1 ms) contradicts the rate table above, where the baseline's p99 is already 1,245 µs at 50K RPS. Both can't be true, and we can't trace which runs the saturation figures came from. We've removed that table rather than leave inconsistent numbers up. A re-run should derive saturation points from a published latency-vs-rate curve.
 
 ### Memory Usage (RSS, steady state at 10K RPS)
 
@@ -381,7 +424,7 @@ wrk2 -t4 -c64 -d120s -R10000 --latency \
 | Native       | 35.1     | +0.9 MB           |
 | WASM         | 48.7     | +14.5 MB          |
 
-The WASM V8 runtime adds ~14 MB of baseline memory for the VM sandbox. This is per-worker-thread in Envoy's architecture, so with 2 workers the overhead is split across threads.
+The WASM configuration used ~14.5 MB more RSS than the baseline, at `--concurrency 2`. Don't read this as a fixed per-Envoy cost. Envoy loads one VM on the main thread and clones it into **each worker thread**, so the overhead multiplies with the worker count rather than being split across threads. We only measured at 2 workers, and we didn't record how RSS was sampled. A re-run should measure RSS at concurrency 1, 2 and 4 with a stated sampling method.
 
 ### CPU Usage (% of one core, at 10K RPS)
 
@@ -395,15 +438,11 @@ The WASM V8 runtime adds ~14 MB of baseline memory for the VM sandbox. This is p
 
 ## Where Does the WASM Overhead Come From?
 
-The ~20-30% latency overhead isn't from bad code. It's structural:
+Part of the measured overhead **was** from our code: the WASM filter rebuilt a 100-entry `HashMap` (100 SipHash inserts plus allocations) on every request, while the native filter used a static map. We can't say how much of the gap that accounts for until we re-run. The remaining sources below are structural, and they're why we expect *some* gap to remain after the fix:
 
-### 1. V8 VM Context Switching
+### 1. Host/Guest Boundary Crossings
 
-Every time Envoy calls into WASM, it crosses from the host (C++) into the V8 sandbox. This involves:
-- Saving host registers
-- Setting up the WASM stack frame
-- Validating memory access boundaries
-- Restoring host state on return
+Every time Envoy calls into WASM, it crosses from the host (C++) into the V8 sandbox, and every host call goes back out. These are function calls through runtime trampolines (not kernel context switches), but each one still has to marshal arguments and set up and tear down frames on both sides.
 
 For our filter, the `on_http_request_headers` call crosses this boundary once, but internally it makes several host calls: `get_http_request_header`, `add_http_request_header`, etc. Each host call crosses the boundary again.
 
@@ -421,9 +460,14 @@ The native filter accesses the header map directly with zero copies.
 
 WASM linear memory is bounds-checked on every access. The V8 runtime uses guard pages and trap-based bounds checking, which is fast but not free. The native filter accesses memory with no bounds checks beyond what the C++ code itself does.
 
-### 4. No SIMD or Intrinsics
+### 4. Hash Map Implementation Differences
 
-The native filter benefits from `absl::flat_hash_map`, which uses SIMD instructions (SSE2/AVX2) for hash probing. The WASM filter uses Rust's `HashMap`, which compiles to WASM's limited instruction set without hardware-specific optimizations.
+The original version of this section said WASM has "no SIMD". That's wrong. WebAssembly has had fixed-width 128-bit SIMD for years, and V8 supports it. The real differences are narrower:
+
+- **Hash function.** Rust's default `HashMap` hasher is SipHash, which resists HashDoS attacks but is slower than the hash `absl::flat_hash_map` uses. For a fairer comparison, use a faster hasher on the Rust side (for example `ahash` or `FxHashMap`).
+- **Group probing.** `absl::flat_hash_map` uses SSE2 for probing on x86. Rust's `HashMap` (hashbrown) has SSE2 and NEON backends, but no WASM SIMD backend, so on `wasm32` it uses its portable implementation. Building with `-C target-feature=+simd128` lets *your* code and LLVM's auto-vectorizer use WASM SIMD, but it doesn't switch hashbrown's probing over.
+
+For a 100-entry map and one lookup per request, both effects are likely small compared with the per-request rebuild above. That's one more thing the re-run should confirm.
 
 ### What Doesn't Cause Overhead
 
@@ -434,14 +478,18 @@ The native filter benefits from `absl::flat_hash_map`, which uses SIMD instructi
 
 ## Profiling: Where the Cycles Go
 
-We use `perf` to profile where CPU time is spent in each configuration:
+> **Do not rely on these profiles.** Both breakdowns below attribute 10-12% of CPU to TLS (BoringSSL), but the benchmark topology is plaintext HTTP on localhost with no TLS anywhere. They can't come from the setup described in this post, so we've withdrawn the conclusions drawn from them. Treat them as illustrative of the *kind* of breakdown to look for, nothing more. Re-profiling the actual setup is part of the re-run.
+
+The original command was also wrong for this setup. With three Envoys running, `-p $(pgrep envoy)` passes several PIDs separated by newlines, while `perf` expects a comma-separated list, so it fails or attributes samples to the wrong process. Profile **one Envoy per run**, by PID, with a higher sampling frequency and DWARF call graphs so the V8 and Wasm frames unwind properly:
 
 ```bash
-perf record -g -F 99 -p $(pgrep envoy) -- sleep 30
+ENVOY_PID=<pid of the Envoy under test>
+perf record -F 999 --call-graph dwarf -p "$ENVOY_PID" -- sleep 30
 perf report
+# Publish flame graphs (e.g. via Brendan Gregg's FlameGraph scripts) alongside the numbers.
 ```
 
-### Native Filter Profile (top functions)
+### Native Filter Profile (top functions) (illustrative; see warning above)
 
 ```
 28.3%  event loop (epoll_wait, connection handling)
@@ -454,7 +502,7 @@ perf report
 19.9%  other (stats, memory allocation, etc.)
 ```
 
-### WASM Filter Profile (top functions)
+### WASM Filter Profile (top functions) (illustrative; see warning above)
 
 ```
 24.2%  event loop (epoll_wait, connection handling)
@@ -469,7 +517,7 @@ perf report
 11.6%  other
 ```
 
-The WASM filter's actual logic (`3.2%`) is comparable to the native filter (`5.1%`). The overhead is almost entirely from V8 VM management (`14.8%`) and ABI boundary crossing (`6.4%`).
+We previously concluded from these profiles that the WASM overhead was "almost entirely" V8 management and ABI crossings. Given the inconsistency above, that conclusion isn't supported. It also ignored the per-request map rebuild, which would show up as filter execution and allocation. We'll revisit it after re-profiling.
 
 ---
 
@@ -485,7 +533,7 @@ Performance isn't everything. Here's the full picture:
 | **Safety** | Full memory access, can crash Envoy | Sandboxed, can't corrupt host memory |
 | **Debugging** | GDB, full symbol access | Limited, mostly `proxy_log` and `wasm-tools` |
 | **Language** | C++ only | Rust, Go, C++, AssemblyScript |
-| **Upgrade path** | Must rebase fork on every Envoy release | Module works across Envoy versions (stable ABI) |
+| **Upgrade path** | Rebuild (and rebase, if forked) on every Envoy release; internal C++ APIs aren't stable | proxy-wasm ABI is stable, so the module normally keeps working, but V8, host-provided attributes and failure semantics change, so regression-test on upgrade |
 | **CI/CD complexity** | High (Bazel, toolchain, ~30GB build cache) | Low (standard Rust/Go toolchain) |
 | **Istio integration** | Custom Envoy image in sidecar | `WasmPlugin` or `EnvoyFilter` CRD, no image change |
 
@@ -524,12 +572,12 @@ Here's a realistic timeline for each approach, assuming a developer who knows th
 
 | Activity | Native C++ | WASM (Rust) |
 |----------|-----------|-------------|
-| Envoy version upgrade | 4-16 hours (rebase fork, fix API breakage, rebuild, test) | 0 hours (module is ABI-stable, just upgrade Envoy) |
+| Envoy version upgrade | 4-16 hours (rebase fork, fix API breakage, rebuild, test) | Regression-test the module against the new Envoy (ABI is stable, but runtime and host behavior can change) |
 | Filter logic change | 30-60 min (rebuild, push image, rolling restart) | 5 min (rebuild .wasm, apply CRD, zero-downtime reload) |
 | CI pipeline maintenance | Ongoing (Bazel cache, toolchain updates, ~30 GB cache) | Minimal (standard Cargo build, < 100 MB) |
 | Per-quarter total | ~8-24 hours | ~1-2 hours |
 
-Over a year of maintaining the filter through 4 Envoy upgrades and 12 logic changes, the native approach costs roughly **40-110 hours** of engineering time versus **8-15 hours** for WASM. That's a 5-7x difference in ongoing human cost.
+These timelines are our estimates, not measurements, and your mileage will vary. The direction is clear, though: a custom native build costs substantially more ongoing engineering time than a WASM module. (Dynamic modules sit in between: no custom Envoy build, but the code runs unsandboxed in Envoy's process, so you own its safety.)
 
 ### The Fork Tax
 
@@ -539,7 +587,7 @@ Maintaining an Envoy fork is expensive. Every Envoy release requires:
 3. Rebuilding and testing the full binary
 4. Updating container images across your fleet
 
-With WASM, you update Envoy independently of your filter. The proxy-wasm ABI is versioned and stable.
+With WASM, you update Envoy independently of your filter. The proxy-wasm ABI is versioned and stable, but you should still regression-test the module on each Envoy upgrade.
 
 ---
 
@@ -547,33 +595,35 @@ With WASM, you update Envoy independently of your filter. The proxy-wasm ABI is 
 
 ### Use WASM When
 
-- **Latency budget allows 20-30% overhead on the filter** (not on total request latency — if total p99 is 10ms and the filter adds 20us vs 15us, nobody cares)
+- **Your latency budget can absorb tens of microseconds per proxy hop at p50, and more in the tail.** In our (provisional) numbers, WASM added 19 µs at p50 and 74 µs at p99 over native at 10K RPS. In a mesh, that applies at **both** the client and server sidecar on every hop, so multiply by hops × 2. Against a millisecond-scale budget, that's usually small.
 - **You want runtime deployability** — update filter logic without restarting proxies
 - **Your team doesn't have C++ expertise**
 - **You're running in Istio** — `WasmPlugin` CRD makes deployment trivial
-- **You need safety guarantees** — WASM can't segfault Envoy
+- **You need memory-safety guarantees.** A WASM bug can't corrupt Envoy's memory (though by default a crashed VM fails closed with 503s, so pick a failure policy)
 - **Multiple teams build filters** — WASM's sandbox prevents one team's bug from crashing another team's filter
 
 ### Use Native C++ When
 
-- **You're at extreme scale** (>50K RPS per sidecar) and every microsecond matters
+- **Every microsecond of tail latency matters** at your request rates (the gap grew with load in our runs)
 - **The filter does heavy computation** — parsing, compression, crypto beyond what Envoy provides
-- **You need SIMD or hardware intrinsics** — WASM's instruction set is limited
+- **You need hardware intrinsics beyond WASM's 128-bit SIMD** (for example AVX2/AVX-512 or crypto instructions)
 - **You're already maintaining an Envoy fork** for other reasons
-- **Memory overhead matters** — the ~14 MB V8 tax is significant in your environment (high pod density, memory-constrained nodes)
+- **Memory overhead matters.** The V8 overhead (about +14.5 MB RSS at 2 workers in our run, growing with worker count) is significant in your environment, for example with high pod density or memory-constrained nodes
+
+If you want native speed without maintaining a custom build, and you trust the code, evaluate **dynamic modules** too.
 
 ### The Realistic Take
 
-For most service mesh deployments, the absolute overhead of WASM is **15-25 microseconds per request**. If your service latency budget is measured in milliseconds (which it almost always is), WASM's overhead is in the noise. The operational cost of maintaining a C++ Envoy fork almost never justifies the performance gain.
+In our provisional numbers at 10K RPS, WASM added about **19 µs at p50, 74 µs at p99 and 186 µs at p99.9** per proxy compared with native, and the gap grew with load. In a mesh, count it at both sidecars on every hop. If your service latency budget is measured in milliseconds, which it usually is, that's typically small. For most teams the operational cost of maintaining a custom Envoy build outweighs the gain. But check the tail against your SLOs, and wait for the re-run (with the per-request map rebuild fixed) before treating these as final.
 
 ---
 
 ## Reproducing These Benchmarks
 
-All benchmark code, Envoy configs, and analysis scripts are structured for reproducibility:
+**The benchmark harness is not published.** We haven't released the configs, scripts or raw HDR histograms behind these numbers, so readers can't independently verify them, and the native filter code above is incomplete (no config proto, factory or BUILD file). Until the harness is published, treat the results as provisional. When we re-run, we'll publish the complete harness with this layout:
 
 ```bash
-# Directory structure
+# Directory structure (planned, not yet published)
 benchmark/
   native/
     tenant_check.h
@@ -590,13 +640,15 @@ benchmark/
     main.go                 # Simple upstream server
   run_benchmark.sh          # Orchestration script
   analyze.py                # Results analysis and plotting
+  results/                  # Raw HDR histograms for every run
 ```
 
 ### Key wrk2 Flags
 
 ```bash
-# -R flag sets constant request rate (avoids coordinated omission)
-# -t threads should match available cores
+# The wrk2 build produces a binary named `wrk`; `wrk2` here is an alias.
+# -R flag sets constant request rate (open-loop; corrects for coordinated omission)
+# -t threads should match the cores you've reserved for the load generator
 # --latency enables HDR histogram output
 # -d duration should be at least 60s for stable results
 wrk2 -t4 -c64 -d120s -R10000 --latency \
@@ -606,20 +658,35 @@ wrk2 -t4 -c64 -d120s -R10000 --latency \
 
 ### Avoiding Common Benchmarking Mistakes
 
-1. **Use `wrk2`, not `wrk`**. Plain `wrk` uses open-loop testing which suffers from coordinated omission — it underreports tail latency by 10-100x.
-2. **Pin CPU cores**. Use `taskset` to pin Envoy, wrk2, and the upstream to specific cores to avoid scheduling jitter.
+1. **Use `wrk2`, not `wrk`**. Plain `wrk` is closed-loop: each connection waits for a response before sending the next request, so it suffers from coordinated omission and underreports tail latency. `wrk2` issues requests on a fixed schedule and corrects for it.
+2. **Pin CPU cores**. Use `taskset` or cpusets to give Envoy, wrk2 and the upstream disjoint cores, run one configuration at a time, and document the layout. (We didn't document this for the runs above; see below.)
 3. **Warm up**. Run 30 seconds of traffic before measuring to let V8 JIT compile the WASM module and let Envoy's connection pools stabilize.
-4. **Multiple runs**. A single run tells you nothing. Run at least 5 times and report the median with error bars.
-5. **Check for saturation**. If CPU is above 80%, you're measuring queuing delay, not filter overhead.
+4. **Multiple runs**. A single run tells you nothing. Run at least 5 times, merge the HDR histograms (or report the median and range per percentile), and show error bars. Don't average percentiles.
+5. **Make the implementations do the same work.** Keep per-request setup out of the WASM context factory, which runs on every request. Check that both sides do exactly what the spec says.
+6. **Check for saturation**. If CPU is above 80%, you're measuring queuing delay, not filter overhead.
+
+### Methodology Notes and Known Limitations
+
+What this post's numbers do and don't support, in one place:
+
+- **Predates the code fix.** All results were measured with the earlier code: a per-request `HashMap` rebuild in the WASM filter, an empty `addDecodedData` call in the native filter, and the tier header added to the request on both sides. The WASM overhead is therefore overstated by an unknown amount. **Everything needs re-running with the corrected code.**
+- **Profiles are inconsistent with the setup** (they show TLS work in a plaintext test) and have been withdrawn as evidence.
+- **The saturation/throughput table was internally inconsistent** and has been withdrawn.
+- **Run statistics:** percentiles were averaged across 5 runs, and no spread was recorded.
+- **Environment:** load generator, Envoy and upstream shared one 8-vCPU box. CPU pinning and whether configurations ran one at a time weren't documented.
+- **Memory** was measured at one concurrency level (2), with an unrecorded sampling method.
+- **Versions:** Envoy v1.32.0 and proxy-wasm Rust SDK 0.2.2, both dated now.
+- **Not published:** harness, configs and raw histograms (see above).
+- **Not compared:** dynamic modules, the Envoy Go filter and `ext_proc`.
 
 ---
 
 ## Conclusion
 
-WASM filters add **20-30% latency overhead on the filter itself** and **~14 MB memory per Envoy instance** compared to native C++ filters. At high request rates (50K+ RPS), the gap widens to ~36%.
+In these provisional measurements, the WASM version of a small header filter cost roughly **4x what the native version cost at p50** (25 µs vs 6 µs over baseline), and more in the tail. In absolute terms it added **19 µs at p50, 74 µs at p99 and 186 µs at p99.9** per proxy over native at 10K RPS, plus **~14.5 MB RSS at 2 workers**. These numbers overstate the sandbox's cost, because the WASM filter we measured rebuilt its lookup table on every request. They need re-running with the corrected code above.
 
-But zoom out: the filter itself is a tiny fraction of total request processing time. In a typical request that traverses TLS, HTTP parsing, routing, upstream connection, and the actual application — the difference between a native and WASM filter is 15-25 microseconds. That's 0.15-0.25% of a 10ms end-to-end request.
+Even so, zoom out. In a mesh you pay this at both sidecars on every hop, but against a typical 10 ms end-to-end request, a p50 cost of a few tens of microseconds per hop is well under 1% of the budget. The tail deserves a closer look against your SLOs.
 
 For the vast majority of use cases, WASM's operational advantages — runtime deployability, safety, multi-language support, and freedom from maintaining an Envoy fork — far outweigh its performance cost.
 
-Fork Envoy only when you have hard evidence that WASM's overhead is your bottleneck. In five years of service mesh consulting, that has never been the case.
+Reach for a custom native build only when you have hard evidence that WASM's overhead is your bottleneck. Even then, evaluate dynamic modules before committing to maintaining your own Envoy build.

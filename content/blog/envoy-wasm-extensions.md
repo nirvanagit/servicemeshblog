@@ -35,18 +35,22 @@ WASM filters communicate with Envoy through the **proxy-wasm ABI** — a well-de
 - gRPC calls to external services
 - Metrics
 
-The `proxy-wasm-go-sdk` is the easiest SDK to work with for Go developers.
+For Go developers, the SDK is [`github.com/proxy-wasm/proxy-wasm-go-sdk`](https://github.com/proxy-wasm/proxy-wasm-go-sdk). It builds with the **upstream Go compiler (1.24+)**, targeting `wasip1`.
+
+> **Using the old SDK?** `github.com/tetratelabs/proxy-wasm-go-sdk` (built with TinyGo) was archived in April 2025. The `proxy-wasm` org SDK is its successor. Your API code mostly carries over, but the import paths, the toolchain (upstream Go instead of TinyGo) and the build command change, and you need Envoy ≥ 1.33 on the host.
 
 ## Building a Custom Header Filter in Go
 
 ### Prerequisites
 
-```bash
-# Install TinyGo (required for proxy-wasm Go compilation)
-brew install tinygo
+- **Go 1.24 or later** (upstream Go; TinyGo isn't needed)
+- **An Envoy ≥ 1.33 host.** The SDK relies on host imports added in that release, so check which Envoy version your Istio release ships.
+- **Optional: [`oras`](https://oras.land/)** if you want to push the module as an OCI artifact instead of building a container image
 
-# Install wasme CLI (optional but useful)
-brew install webassemblyhub/tap/wasme
+```bash
+go version   # must report go1.24 or newer
+go mod init example.com/my-wasm-filter
+go get github.com/proxy-wasm/proxy-wasm-go-sdk
 ```
 
 ### Project Structure
@@ -65,27 +69,36 @@ my-wasm-filter/
 package main
 
 import (
-    "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm"
-    "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
+    "github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm"
+    "github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm/types"
 )
 
-func main() {
+// With upstream Go's wasip1 reactor build, main() stays empty and
+// contexts are registered in init().
+func main() {}
+
+func init() {
     proxywasm.SetVMContext(&vmContext{})
 }
 
-type vmContext struct{}
-
-func (*vmContext) OnVMStart(vmConfigurationSize int) types.OnVMStartStatus {
-    return types.OnVMStartStatusOK
+type vmContext struct {
+    // Default no-op implementations for the VMContext methods we don't override.
+    types.DefaultVMContext
 }
 
 func (*vmContext) NewPluginContext(contextID uint32) types.PluginContext {
     return &pluginContext{}
 }
 
-type pluginContext struct{}
+type pluginContext struct {
+    // Provides OnPluginDone, OnQueueReady, OnTick, NewTcpContext, etc.
+    // Without it, pluginContext doesn't implement types.PluginContext.
+    types.DefaultPluginContext
+}
 
 func (*pluginContext) OnPluginStart(pluginConfigurationSize int) types.OnPluginStartStatus {
+    // Read per-plugin settings here with proxywasm.GetPluginConfiguration()
+    // if you pass pluginConfig in the WasmPlugin resource.
     return types.OnPluginStartStatusOK
 }
 
@@ -112,7 +125,8 @@ func (ctx *httpContext) OnHttpRequestHeaders(numHeaders int, endOfStream bool) t
         return types.ActionContinue
     }
 
-    proxywasm.LogInfof("processed request from user-agent: %s", userAgent)
+    // Debug level: an info log on every request is noisy at scale.
+    proxywasm.LogDebugf("processed request from user-agent: %s", userAgent)
     return types.ActionContinue
 }
 
@@ -123,41 +137,49 @@ func (ctx *httpContext) OnHttpResponseHeaders(numHeaders int, endOfStream bool) 
         proxywasm.LogWarnf("failed to remove server header: %v", err)
     }
 
-    // Add security headers
+    // Set security headers. Replace (rather than Add) so we don't create
+    // duplicates when the upstream already sets the header.
     headers := [][2]string{
         {"x-content-type-options", "nosniff"},
         {"x-frame-options", "DENY"},
-        {"x-xss-protection", "1; mode=block"},
+        // Browsers only honor HSTS over HTTPS.
+        {"strict-transport-security", "max-age=31536000; includeSubDomains"},
     }
     for _, h := range headers {
-        _ = proxywasm.AddHttpResponseHeader(h[0], h[1])
+        if err := proxywasm.ReplaceHttpResponseHeader(h[0], h[1]); err != nil {
+            proxywasm.LogWarnf("failed to set %s: %v", h[0], err)
+        }
     }
 
     return types.ActionContinue
 }
 ```
 
+We deliberately don't send `x-xss-protection: 1; mode=block`. That header is deprecated, and current guidance is to omit it or send `0`. If you want a `Content-Security-Policy`, set it per application, because a generic policy injected at the proxy can easily break pages.
+
 ### Building the WASM Binary
+
+Note that the recipe lines in a Makefile must be indented with a **tab**, not spaces, or `make` fails with "missing separator".
 
 ```makefile
 # Makefile
 .PHONY: build test
 
 build:
-    tinygo build -o filter.wasm -scheduler=none -target=wasi ./...
+	GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o filter.wasm .
 
 test:
-    go test -v ./...
+	go test -v ./...
 ```
 
 ```bash
 make build
-# Output: filter.wasm (~200KB)
+ls -lh filter.wasm
 ```
 
 ### Unit Testing WASM Filters
 
-The proxy-wasm Go SDK includes a test harness that lets you unit test filters without Envoy:
+The proxy-wasm Go SDK includes a host emulator (`proxytest`) that lets you unit test filters with plain `go test`, without Envoy or a Wasm build:
 
 ```go
 // main_test.go
@@ -166,8 +188,8 @@ package main
 import (
     "testing"
     "github.com/stretchr/testify/require"
-    "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/proxytest"
-    "github.com/tetratelabs/proxy-wasm-go-sdk/proxywasm/types"
+    "github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm/proxytest"
+    "github.com/proxy-wasm/proxy-wasm-go-sdk/proxywasm/types"
 )
 
 func TestOnHttpRequestHeaders(t *testing.T) {
@@ -207,12 +229,25 @@ func TestOnHttpRequestHeaders(t *testing.T) {
 
 ### Store the WASM in an OCI Registry
 
+Istio's image fetcher implements the [Wasm Image Specification](https://github.com/solo-io/wasm/blob/master/spec/README.md). The simplest compatible layout is the "compat" variant: a single-layer image whose layer contains the module as `plugin.wasm`. The image layout is what makes or breaks Istio's fetch, so here's the whole Dockerfile:
+
+```dockerfile
+# Dockerfile
+FROM scratch
+COPY filter.wasm ./plugin.wasm
+```
+
 ```bash
-# Build and push to OCI registry (Docker Hub or GHCR)
+# Build and push to an OCI registry (Docker Hub, GHCR, ECR, ...)
 docker build -t ghcr.io/yourorg/header-filter:v1.0.0 \
   --label "org.opencontainers.image.title=header-filter" .
 docker push ghcr.io/yourorg/header-filter:v1.0.0
+
+# Record the digest. You'll pin to it below.
+docker buildx imagetools inspect ghcr.io/yourorg/header-filter:v1.0.0
 ```
+
+Alternatively, push a Wasm OCI artifact directly with [`oras`](https://oras.land/), using the spec's `application/vnd.module.wasm.content.layer.v1+wasm` layer media type.
 
 ### Apply via WasmPlugin CRD
 
@@ -226,43 +261,65 @@ spec:
   selector:
     matchLabels:
       app: frontend
+  # Pin by digest. A tag is mutable: re-pushing v1.0.0 would silently change
+  # the code in every sidecar, and pods that pulled at different times could
+  # run different versions.
   url: oci://ghcr.io/yourorg/header-filter:v1.0.0
-  phase: AUTHN
-  pluginConfig:
-    strict_mode: true
+  sha256: <digest-from-the-push-step-without-the-sha256:-prefix>
+  # Explicit failure policy. The default (FAIL_CLOSE) turns a fetch failure or
+  # a panic into 5xx for every request to frontend.
+  failStrategy: FAIL_OPEN
 ```
+
+Some notes on the choices:
+
+- **Digest pinning.** With `sha256` set (or an `@sha256:` digest in the `url`), Istio verifies the module it pulled, and `imagePullPolicy` no longer matters. Without it, the default `IfNotPresent` (or `Always` for `:latest`) means different pods can end up with different builds.
+- **`failStrategy`.** This filter only adds hardening headers, so we judge a brief period without them to be less harmful than an outage, and choose `FAIL_OPEN`. Make the opposite choice (`FAIL_CLOSE`) for anything that enforces authentication or authorization. `FAIL_RELOAD` (recreate the VM after a runtime error) is a middle ground. See the [WasmPlugin reference](https://istio.io/latest/docs/reference/config/proxy_extensions/wasm-plugin/).
+- **No `phase`.** The filter doesn't depend on other filters, so we leave `phase` unset (Istio places it just before the router). Istio's reference advises against setting a phase for independent plugins.
+- **No `pluginConfig`.** This filter takes no configuration. If yours does, pass it in `pluginConfig` and read it in `OnPluginStart` with `proxywasm.GetPluginConfiguration()`.
+- **Ambient mode.** `selector` is ignored for waypoint proxies. Use `targetRefs` (for example, pointing at a `Service` or `Gateway`) instead.
 
 ```bash
 kubectl apply -f wasmplugin.yaml
 
-# Verify it loaded
+# `kubectl get` only shows that the API server accepted the object...
 kubectl get wasmplugin -n production
-istioctl proxy-config log deploy/frontend --level wasm:debug
+
+# ...so verify the filter was actually delivered to the proxy (via ECDS)
+istioctl proxy-config ecds deploy/frontend -n production
+istioctl proxy-status          # ECDS column should be SYNCED
+
+# Check for fetch or load errors from istio-agent / Envoy
+kubectl logs deploy/frontend -n production -c istio-proxy | grep -i wasm
+
+# Optional: turn up Wasm logging while debugging
+istioctl proxy-config log deploy/frontend -n production --level wasm:debug
 ```
 
 ## Performance Considerations
 
-WASM filters have overhead vs. native C++ filters:
+WASM filters have overhead vs. native C++ filters. For a small header filter, the overhead is in **microseconds**, not milliseconds. In our [native vs WASM benchmark](/blog/native-vs-wasm-filter-benchmark/) (a Rust filter, single Envoy, 10K RPS), the WASM filter added about 19µs at p50 and about 74µs at p99 compared with the same filter built natively. Those numbers come with caveats that are spelled out in that post, and they need re-running.
 
 | Aspect | Native C++ | WASM |
 |--------|-----------|------|
-| Latency overhead | ~0.1ms | ~0.5–2ms |
-| Memory per instance | Shared | ~2–4MB WASM runtime |
-| Compile time | Slow (rebuild Envoy) | Fast (tinygo ~5s) |
+| Latency overhead | Lowest | Microseconds per request for a small header filter. Scales with the number of host calls and with body access (body bytes are copied into the sandbox) |
+| Memory | No extra runtime | One VM per worker thread plus one on the main thread. Measure sidecar RSS at your real `concurrency` (the benchmark saw about +14.5 MB RSS at 2 workers) |
+| Compile time | Slow (rebuild Envoy) | Fast (only the filter is compiled) |
 | Deploy without restart | No | Yes |
 
-For latency-sensitive paths, keep WASM filters lightweight. Complex business logic is better off in an external `ext_authz` or `ext_proc` service.
+For latency-sensitive paths, keep WASM filters lightweight and minimize host calls. Complex business logic is better off in an external `ext_authz` or `ext_proc` service.
 
 ## Common Pitfalls
 
 1. **Blocking calls are not allowed** — WASM runs in Envoy's event loop. Never make synchronous HTTP calls. Use `DispatchHttpCall` for async external calls.
-2. **Memory limits** — Default WASM module heap is 100MB. Set `vm_config.runtime: envoy.wasm.runtime.v8` and configure heap size if needed.
+2. **Memory isn't capped by a config knob** — Envoy's `VmConfig` has no heap or memory-size field. A module's linear memory grows on demand up to the maximum the module itself declares, so memory-hungry filters (especially ones that buffer bodies) grow sidecar RSS. Keep allocations bounded and watch RSS.
 3. **No filesystem access** — WASM is sandboxed. Read config from plugin config JSON, not files.
-4. **Shared state is per-worker** — Envoy runs multiple workers. Use the shared KV store API for cross-worker state.
+4. **Filter state is per-worker** — Envoy runs multiple workers, each with its own VM. Use the shared KV store API (process-wide, keyed by `vm_id`) for cross-worker state.
+5. **A panic means 503s by default** — see `failStrategy` above.
 
 ## Conclusion
 
-WASM filters hit a sweet spot between flexibility and performance. For teams using Istio, the `WasmPlugin` CRD makes deployment seamless. Start with the proxy-wasm-go-sdk, write unit tests with the emulator, and profile before deploying to latency-sensitive paths.
+WASM filters hit a sweet spot between flexibility and performance. For teams using Istio, the `WasmPlugin` CRD makes deployment straightforward. Start with the `proxy-wasm` org Go SDK on upstream Go, write unit tests with the emulator, pin modules by digest, pick a failure strategy on purpose, and profile before deploying to latency-sensitive paths.
 
 ---
 
