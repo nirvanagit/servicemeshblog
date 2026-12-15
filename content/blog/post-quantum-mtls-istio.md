@@ -128,7 +128,7 @@ kubectl exec -n bookinfo "$POD" -c pcap -- \
 # generate some traffic, then wait for the 60 seconds to run out
 ```
 
-Running `sleep 3600` as the container's main process keeps it alive between captures for up to an hour. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it. The one-hour limit is deliberate: the debug container stops on its own even if you forget to clean up.
+Running `sleep 3600` as the container's main process keeps it alive between captures for up to an hour. If tcpdump were the main process, stopping it would end the container, and the capture would be lost with it. The one-hour limit is deliberate: the debug container stops on its own even if you forget to clean up. Once it has stopped, the name `pcap` stays taken on that pod, so a later capture needs a different `--container` name or a fresh pod.
 
 **Clean up when you're done.** Ephemeral containers can't be removed from a pod, and you can't reliably stop this one from inside: `sleep` is the first process in its container, and Linux ignores signals to that process unless it has set a handler, which `sleep` hasn't. So `kill 1` does nothing. Delete the pod and let its Deployment recreate it:
 
